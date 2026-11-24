@@ -1,0 +1,14 @@
+.git
+.freebuff
+.env
+.env.*
+!.env.example
+**/node_modules/
+**/target/
+**/dist/
+server/data/
+render/
+*.zip
+*.pdf
+*.pptx
+*.docx

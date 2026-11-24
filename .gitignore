@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+server/data/
+server/target/
+web/node_modules/
+web/dist/
+web/dev.log
+SafeHeap.zip
+CP210x_Universal_Windows_Driver/
+.freebuff/
