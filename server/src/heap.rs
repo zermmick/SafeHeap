@@ -67,10 +67,17 @@ pub struct SphereNode {
     pub layer: Layer,
     /// Lattice coordinates (column, row, layer) used to draw crystal bonds.
     pub grid: [usize; 3],
+    /// Scene position; spacing is exaggerated so the spheres stay touchable.
     pub position: [f64; 3],
-    pub moisture: f64,
-    pub temperature: f64,
+    /// Real offset from the host sphere in metres (+x east, +y up, +z north).
+    pub offset_m: [f64; 3],
+    pub distance_m: f64,
+    pub host: bool,
+    pub moisture: Option<f64>,
+    pub temperature: Option<f64>,
+    pub telemetry: Option<SensorTelemetry>,
     pub risk_level: RiskLevel,
+    pub simulated: bool,
     pub raked: bool,
     pub raked_at_ms: Option<i64>,
     pub moisture_at_rake: Option<f32>,
@@ -113,6 +120,80 @@ const X_STEP: f64 = 1.15;
 const Z_ROW: [f64; ROWS] = [-2.05, 2.05];
 const LAYER_Y: [f64; 3] = [3.35, 2.0, 0.7];
 const LAYERS: [Layer; 3] = [Layer::Surface, Layer::Mid, Layer::Bottom];
+
+/// Configured placement geometry, in metres. This is a plan, not a field RF test.
+///
+/// One configured sphere is the host and is the origin for planned offsets.
+/// The planned grid has 20 cm pitch and a maximum pair distance below 1 m.
+/// Actual ESP-NOW performance in a loaded heap still needs a field test.
+///
+/// The 3D scene deliberately exaggerates the spacing so the spheres stay
+/// touchable on a tablet; `offset_m` and `distance_m` describe configured values.
+pub const PITCH_M: f64 = 0.2;
+pub const RANGE_M: f64 = 1.0;
+/// Grid cell of the host sphere: middle column, front row, mid-core layer, so
+/// the host is as close to the centre of the trellis as a lattice cell allows.
+pub const HOST_GRID: [usize; 3] = [2, 0, 1];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshGeometry {
+    pub host_id: String,
+    pub pitch_m: f64,
+    pub max_from_host_m: f64,
+    pub max_pair_m: f64,
+    pub range_m: f64,
+    pub within_budget: bool,
+    pub sphere_count: usize,
+}
+
+/// Offset in metres from the host sphere: `+x` east, `+y` up, `+z` north.
+pub fn offset_m(grid: [usize; 3]) -> [f64; 3] {
+    [
+        (grid[0] as f64 - HOST_GRID[0] as f64) * PITCH_M,
+        (HOST_GRID[2] as f64 - grid[2] as f64) * PITCH_M,
+        (grid[1] as f64 - HOST_GRID[1] as f64) * PITCH_M,
+    ]
+}
+
+pub fn host_id() -> String {
+    layout()
+        .into_iter()
+        .find(|spec| spec.grid == HOST_GRID)
+        .map(|spec| spec.id)
+        .unwrap_or_default()
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+fn offset_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Geometry computed from the configured trellis dimensions.
+pub fn mesh() -> MeshGeometry {
+    let specs = layout();
+    let mut max_from_host: f64 = 0.0;
+    let mut max_pair: f64 = 0.0;
+    for (i, a) in specs.iter().enumerate() {
+        let a_offset = offset_m(a.grid);
+        max_from_host = max_from_host.max(offset_distance(a_offset, [0.0; 3]));
+        for b in specs.iter().skip(i + 1) {
+            max_pair = max_pair.max(offset_distance(a_offset, offset_m(b.grid)));
+        }
+    }
+    MeshGeometry {
+        host_id: host_id(),
+        pitch_m: PITCH_M,
+        max_from_host_m: round3(max_from_host),
+        max_pair_m: round3(max_pair),
+        range_m: RANGE_M,
+        within_budget: max_pair < RANGE_M,
+        sphere_count: specs.len(),
+    }
+}
 
 /// Zone assignment per lattice cell (row-major: index = row * COLS + col).
 const LAYER_ZONES: [[&str; 10]; 3] = [
@@ -162,13 +243,84 @@ pub struct RakeInfo {
     pub moisture: f32,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SensorTelemetry {
+    #[serde(alias = "hardware_id", alias = "device_id")]
+    pub hardware_id: Option<String>,
+    #[serde(alias = "sht4x_temp_c", alias = "temperature", alias = "temperature_c")]
+    pub temperature_c: Option<f64>,
+    #[serde(alias = "sht4x_rh_pct", alias = "rh_pct", alias = "humidity_pct")]
+    pub humidity_pct: Option<f64>,
+    #[serde(
+        alias = "moisture",
+        alias = "emc_wet_basis_pct",
+        alias = "moisture_wet_basis_pct"
+    )]
+    pub moisture_wet_basis_pct: Option<f64>,
+    #[serde(alias = "emc_dry_basis_pct", alias = "moisture_dry_basis_pct")]
+    pub moisture_dry_basis_pct: Option<f64>,
+    #[serde(alias = "cap_pads_raw", alias = "pads_raw")]
+    pub cap_pads_raw: Option<[u16; 4]>,
+    #[serde(alias = "pads_contact")]
+    pub pads_contact: Option<[bool; 4]>,
+    #[serde(alias = "dielectric_est_er")]
+    pub dielectric_est_er: Option<f64>,
+    #[serde(alias = "battery_v")]
+    pub battery_v: Option<f64>,
+    #[serde(alias = "rssi_dbm")]
+    pub rssi_dbm: Option<i32>,
+    #[serde(alias = "firmware_version", alias = "fw_version")]
+    pub firmware_version: Option<String>,
+    #[serde(alias = "calibration_id")]
+    pub calibration_id: Option<String>,
+    #[serde(alias = "timestamp_epoch", alias = "timestamp_ms")]
+    pub timestamp_epoch: Option<i64>,
+    #[serde(alias = "risk_index")]
+    pub edge_risk_index: Option<f64>,
+    #[serde(alias = "clock_hours_remaining")]
+    pub clock_hours_remaining: Option<f64>,
+    #[serde(alias = "status_color")]
+    pub status_color: Option<String>,
+    #[serde(alias = "find_me_active")]
+    pub find_me_active: Option<bool>,
+    #[serde(alias = "batch_sha256_chain", alias = "chain_head")]
+    pub batch_sha256_chain: Option<String>,
+    pub hmac: Option<String>,
+    pub zone: Option<String>,
+}
+
+impl SensorTelemetry {
+    fn has_packet_data(&self) -> bool {
+        self.hardware_id.is_some()
+            || self.temperature_c.is_some()
+            || self.humidity_pct.is_some()
+            || self.moisture_wet_basis_pct.is_some()
+            || self.moisture_dry_basis_pct.is_some()
+            || self.cap_pads_raw.is_some()
+            || self.pads_contact.is_some()
+            || self.dielectric_est_er.is_some()
+            || self.battery_v.is_some()
+            || self.rssi_dbm.is_some()
+            || self.firmware_version.is_some()
+            || self.calibration_id.is_some()
+            || self.timestamp_epoch.is_some()
+            || self.edge_risk_index.is_some()
+            || self.status_color.is_some()
+            || self.find_me_active.is_some()
+            || self.batch_sha256_chain.is_some()
+            || self.hmac.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct LastReading {
     pub moisture: Option<f64>,
     pub temperature: Option<f64>,
     pub seq: u64,
     pub at_ms: i64,
+    pub telemetry: SensorTelemetry,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -235,47 +387,48 @@ fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-pub fn build_nodes(mode: Mode, wet: bool, runtime: &HeapRuntime) -> Vec<SphereNode> {
-    let zones = data::zones(mode, wet);
-    let by_id: HashMap<&str, &data::Zone> = zones.iter().map(|zone| (zone.id, zone)).collect();
+pub fn build_nodes(mode: Mode, _wet: bool, runtime: &HeapRuntime) -> Vec<SphereNode> {
     layout()
         .into_iter()
         .map(|spec| {
-            let zone = by_id
-                .get(spec.zone)
-                .copied()
-                .expect("lattice zone exists in batch data");
             let reading = runtime.readings.get(&spec.id);
             let moisture = runtime
                 .moisture
                 .get(&spec.id)
                 .copied()
-                .or_else(|| reading.and_then(|reading| reading.moisture))
-                .unwrap_or(zone.emc);
-            let temperature = reading
-                .and_then(|reading| reading.temperature)
-                .unwrap_or(zone.temp);
-            let risk_level = mode.risk_level(moisture);
+                .or_else(|| reading.and_then(|reading| reading.moisture));
+            let temperature = reading.and_then(|reading| reading.temperature);
+            let risk_level = moisture.map_or(RiskLevel::Normal, |value| mode.risk_level(value));
             let rake = runtime
                 .raked
                 .get(&spec.id)
                 .copied()
                 .filter(|_| risk_level != RiskLevel::Normal);
             let collected = runtime.collected.get(&spec.id).copied();
+            let detected =
+                reading.is_some_and(|item| item.seq > 0 || item.telemetry.has_packet_data());
+            let last_seen_ms = detected.then(|| reading.map(|item| item.at_ms)).flatten();
+            let offset = offset_m(spec.grid);
+            let simulated = runtime.moisture.contains_key(&spec.id);
             SphereNode {
                 id: spec.id,
                 zone: spec.zone,
                 layer: spec.layer,
                 grid: spec.grid,
                 position: spec.position,
-                moisture: round1(moisture),
+                offset_m: [round3(offset[0]), round3(offset[1]), round3(offset[2])],
+                distance_m: round3(offset_distance(offset, [0.0; 3])),
+                host: spec.grid == HOST_GRID,
+                moisture: moisture.map(round1),
                 temperature,
+                telemetry: reading.map(|item| item.telemetry.clone()),
                 risk_level,
+                simulated,
                 raked: rake.is_some(),
                 raked_at_ms: rake.map(|info| info.at_ms),
                 moisture_at_rake: rake.map(|info| info.moisture),
-                detected: reading.is_some(),
-                last_seen_ms: reading.map(|reading| reading.at_ms),
+                detected,
+                last_seen_ms,
                 collected: collected.is_some(),
                 collected_at_ms: collected.map(|event| event.at_ms),
                 collection_source: collected.map(|event| event.source),
@@ -327,20 +480,16 @@ pub fn totem(nodes: &[SphereNode], realert_secs: u64, auto_realert: bool) -> Tot
     }
 }
 
-pub fn rake(
-    runtime: &mut HeapRuntime,
-    mode: Mode,
-    wet: bool,
-    id: &str,
-) -> Option<SphereNode> {
+pub fn rake(runtime: &mut HeapRuntime, mode: Mode, wet: bool, id: &str) -> Option<SphereNode> {
     let node = build_nodes(mode, wet, runtime)
         .into_iter()
         .find(|node| node.id == id)?;
+    let moisture = node.moisture?;
     runtime.raked.insert(
         id.to_string(),
         RakeInfo {
             at_ms: now_ms(),
-            moisture: node.moisture as f32,
+            moisture: moisture as f32,
         },
     );
     build_nodes(mode, wet, runtime)
@@ -354,12 +503,7 @@ pub fn node_exists(id: &str) -> bool {
 
 /// Auto re-alert: a raked pocket that has not dried by 0.5% wb inside the
 /// timeout window loses its raked flag, so the alert and totem return.
-pub fn release_stale(
-    runtime: &mut HeapRuntime,
-    mode: Mode,
-    wet: bool,
-    timeout_secs: u64,
-) -> bool {
+pub fn release_stale(runtime: &mut HeapRuntime, mode: Mode, wet: bool, timeout_secs: u64) -> bool {
     let nodes = build_nodes(mode, wet, runtime);
     let now = now_ms();
     let mut released = false;
@@ -373,7 +517,10 @@ pub fn release_stale(
         if now - rake.at_ms < timeout_secs as i64 * 1000 {
             continue;
         }
-        if rake.moisture as f64 - node.moisture >= MIN_DRY_DROP {
+        let Some(moisture) = node.moisture else {
+            continue;
+        };
+        if rake.moisture as f64 - moisture >= MIN_DRY_DROP {
             continue;
         }
         runtime.raked.remove(&node.id);
@@ -424,43 +571,33 @@ pub fn step_dry(runtime: &mut HeapRuntime, mode: Mode) -> usize {
     stepped
 }
 
-/// The batch is already reporting at boot; ingestion replaces these entries.
-pub fn seed_detected(runtime: &mut HeapRuntime) {
-    let now = now_ms();
-    for spec in layout() {
-        runtime.readings.entry(spec.id).or_insert(LastReading {
-            moisture: None,
-            temperature: None,
-            seq: 0,
-            at_ms: now,
-        });
-    }
-}
-
 /// Store the latest gateway reading. Out-of-order and unknown spheres are rejected.
 pub fn record_reading(
     runtime: &mut HeapRuntime,
     id: &str,
     seq: u64,
-    moisture: Option<f64>,
-    temperature: Option<f64>,
+    telemetry: SensorTelemetry,
 ) -> bool {
     if !node_exists(id) {
         return false;
     }
-    let previous = runtime.readings.get(id).copied();
-    if let Some(existing) = previous {
+    runtime.moisture.remove(id);
+    let previous = runtime.readings.get(id).cloned();
+    if let Some(existing) = &previous {
         if seq < existing.seq {
             return false;
         }
     }
+    let moisture = telemetry.moisture_wet_basis_pct;
+    let temperature = telemetry.temperature_c;
     runtime.readings.insert(
         id.to_string(),
         LastReading {
-            moisture: moisture.or_else(|| previous.and_then(|reading| reading.moisture)),
-            temperature: temperature.or_else(|| previous.and_then(|reading| reading.temperature)),
+            moisture,
+            temperature,
             seq,
             at_ms: now_ms(),
+            telemetry,
         },
     );
     true
@@ -603,6 +740,36 @@ pub async fn dispatch_ping(id: &str, zone: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn trellis_fits_the_one_metre_mesh_budget() {
+        let geometry = mesh();
+        assert_eq!(geometry.sphere_count, 30);
+        assert_eq!(geometry.host_id, host_id());
+        assert!(!geometry.host_id.is_empty());
+        assert!(geometry.max_from_host_m <= 0.5, "{geometry:?}");
+        assert!(geometry.max_pair_m < RANGE_M, "{geometry:?}");
+        assert!(geometry.within_budget);
+
+        let nodes = build_nodes(data::Mode::Copra, false, &HeapRuntime::default());
+        let hosts: Vec<_> = nodes.iter().filter(|node| node.host).collect();
+        assert_eq!(hosts.len(), 1, "exactly one host sphere");
+        assert_eq!(hosts[0].distance_m, 0.0);
+        for node in &nodes {
+            assert!(node.distance_m < RANGE_M, "{} is out of reach", node.id);
+        }
+
+        let mut nearest = f64::MAX;
+        for (i, a) in nodes.iter().enumerate() {
+            for b in nodes.iter().skip(i + 1) {
+                nearest = nearest.min(offset_distance(a.offset_m, b.offset_m));
+            }
+        }
+        assert!(
+            (nearest - PITCH_M).abs() < 1e-9,
+            "closest spheres are {nearest} m apart"
+        );
+    }
+
     fn runtime() -> HeapRuntime {
         HeapRuntime::default()
     }
@@ -689,7 +856,12 @@ mod tests {
         trigger_demo(&mut rt, Mode::Copra, RiskLevel::Risk);
         rake(&mut rt, Mode::Copra, false, "C2-3").unwrap();
         rt.raked.get_mut("C2-3").unwrap().at_ms = now_ms() - 21_000;
-        assert!(release_stale(&mut rt, Mode::Copra, false, DEMO_REALERT_SECS));
+        assert!(release_stale(
+            &mut rt,
+            Mode::Copra,
+            false,
+            DEMO_REALERT_SECS
+        ));
         let nodes = build_nodes(Mode::Copra, false, &rt);
         let node = nodes.iter().find(|n| n.id == "C2-3").unwrap();
         assert!(!node.raked);
@@ -713,7 +885,6 @@ mod tests {
     #[test]
     fn collection_counts_expected_detected_and_left() {
         let mut rt = HeapRuntime::default();
-        seed_detected(&mut rt);
         let summary = collection_summary(&build_nodes(Mode::Copra, false, &rt));
         assert_eq!(
             (
@@ -722,7 +893,7 @@ mod tests {
                 summary.collected,
                 summary.left
             ),
-            (30, 30, 0, 30)
+            (30, 0, 0, 30)
         );
 
         collect(&mut rt, Mode::Copra, false, "A1-1", CollectionSource::Qr).unwrap();
@@ -739,17 +910,26 @@ mod tests {
     #[test]
     fn ingest_reading_becomes_the_source_of_truth() {
         let mut rt = HeapRuntime::default();
-        assert!(record_reading(&mut rt, "C2-1", 4, Some(13.6), Some(35.4)));
+        let telemetry = SensorTelemetry {
+            moisture_wet_basis_pct: Some(13.6),
+            temperature_c: Some(35.4),
+            ..SensorTelemetry::default()
+        };
+        assert!(record_reading(&mut rt, "C2-1", 4, telemetry));
         let node = build_nodes(Mode::Copra, false, &rt)
             .into_iter()
             .find(|node| node.id == "C2-1")
             .unwrap();
-        assert_eq!(node.moisture, 13.6);
-        assert_eq!(node.temperature, 35.4);
+        assert_eq!(node.moisture, Some(13.6));
+        assert_eq!(node.temperature, Some(35.4));
         assert_eq!(node.risk_level, RiskLevel::Critical);
         assert!(node.detected);
-        assert!(!record_reading(&mut rt, "C2-1", 3, Some(9.0), None));
-        assert!(!record_reading(&mut rt, "ZZ-9", 1, None, None));
+        let old_telemetry = SensorTelemetry {
+            moisture_wet_basis_pct: Some(9.0),
+            ..SensorTelemetry::default()
+        };
+        assert!(!record_reading(&mut rt, "C2-1", 3, old_telemetry.clone()));
+        assert!(!record_reading(&mut rt, "ZZ-9", 1, old_telemetry));
     }
 
     #[test]

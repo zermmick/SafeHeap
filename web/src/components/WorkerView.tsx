@@ -89,8 +89,25 @@ export default function WorkerView({
   const needsAction = status === "risk" || status === "critical";
   const alertCount = totem.activeAlertNodes.length;
   const headline =
-    totem.color === "RED" ? "TURN THE HEAP NOW" : totem.color === "ORANGE" ? "TURN THE HEAP" : "YARD IS SAFE";
-  const stateText = needsAction ? "NEEDS RAKING" : status === "drying" ? "RAKED — DRYING" : "ALL CLEAR";
+    node.simulated
+      ? "DEMO ALERT PREVIEW"
+      : status === "unknown"
+      ? "WAITING FOR SENSOR DATA"
+      : totem.color === "RED"
+        ? "REPORTED READING · CHECK"
+        : totem.color === "ORANGE"
+          ? "PROTOTYPE WATCH"
+          : "NO REPORTED ALERT";
+  const stateText =
+    node.simulated
+      ? "SIMULATED DATA ONLY"
+      : status === "unknown"
+        ? "AWAITING MOISTURE DATA"
+        : needsAction
+          ? "PROTOTYPE THRESHOLD CROSSED"
+          : status === "drying"
+            ? "RAKE ACTION RECORDED"
+            : "WITHIN PROTOTYPE BAND";
 
   useEffect(() => {
     if (!totem.alertActive) return;
@@ -113,9 +130,13 @@ export default function WorkerView({
         </div>
         <div className="worker-totem-sub">
           <strong>
-            {alertCount ? `${alertCount} ball${alertCount > 1 ? "s" : ""} need attention` : "No ball needs attention"}
+            {alertCount
+              ? `${alertCount} dashboard alert${alertCount > 1 ? "s" : ""} · review source data`
+              : status === "unknown"
+                ? "No calibrated moisture reading for this ball"
+                : "No reported prototype alert"}
           </strong>
-          <span className="worker-tag">{totem.color}</span>
+          <span className="worker-tag">Dashboard preview · {totem.color}</span>
         </div>
       </div>
 
@@ -173,8 +194,8 @@ export default function WorkerView({
                 ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
                 : `Buzzer and LED on ${node.id} are active`
               : needsAction
-                ? "Tap the button after you have turned this heap."
-                : "Tap any ball to find it in the yard."}
+                ? "This button records that you turned this heap; it does not activate hardware."
+                : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
           </p>
         </div>
       </div>

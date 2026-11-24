@@ -19,15 +19,55 @@ export interface Zone {
   position: [number, number, number];
 }
 
+export interface MeshGeometry {
+  hostId: string;
+  pitchM: number;
+  maxFromHostM: number;
+  maxPairM: number;
+  rangeM: number;
+  withinBudget: boolean;
+  sphereCount: number;
+}
+
+export interface SensorTelemetry {
+  hardwareId: string | null;
+  temperatureC: number | null;
+  humidityPct: number | null;
+  moistureWetBasisPct: number | null;
+  moistureDryBasisPct: number | null;
+  capPadsRaw: [number, number, number, number] | null;
+  padsContact: [boolean, boolean, boolean, boolean] | null;
+  dielectricEstEr: number | null;
+  batteryV: number | null;
+  rssiDbm: number | null;
+  firmwareVersion: string | null;
+  calibrationId: string | null;
+  timestampEpoch: number | null;
+  edgeRiskIndex: number | null;
+  clockHoursRemaining: number | null;
+  statusColor: string | null;
+  findMeActive: boolean | null;
+  batchSha256Chain: string | null;
+  hmac: string | null;
+  zone: string | null;
+}
+
 export interface SphereNode {
   id: string;
   zone: string;
   layer: NodeLayer;
   grid: [number, number, number];
+  /** Scene position; the drawn spacing is exaggerated for touch targets. */
   position: [number, number, number];
-  moisture: number;
-  temperature: number;
+  /** Real offset from the host sphere in metres (+x east, +y up, +z north). */
+  offsetM: [number, number, number];
+  distanceM: number;
+  host: boolean;
+  moisture: number | null;
+  temperature: number | null;
+  telemetry?: SensorTelemetry | null;
   riskLevel: RiskLevel;
+  simulated: boolean;
   raked: boolean;
   rakedAtMs: number | null;
   moistureAtRake: number | null;
@@ -79,8 +119,8 @@ export const BATCH: BatchMeta = {
   started: "20 Nov 2026, 06:40",
   weightKg: 6000,
   nodes: 30,
-  hash: "8f3c 2a71 9d04 b6e8 4c17 0a52 d9f1 a91e",
-  calibration: "CAL-COPRA-2026-11-A",
+  hash: "Not generated",
+  calibration: "Not reported by hardware",
 };
 
 const META: Array<[string, string, string]> = [

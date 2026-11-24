@@ -14,20 +14,21 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
 use tracing_subscriber::EnvFilter;
 
 use data::{BATCH_ID, Mode};
-use heap::{CollectionSource, HeapRuntime, RiskLevel, SphereNode, TotemCommand};
+use heap::{CollectionSource, HeapRuntime, RiskLevel, SensorTelemetry, SphereNode, TotemCommand};
 use mongo_store::MongoStore;
 
 #[derive(Clone)]
@@ -88,12 +89,6 @@ impl AppState {
             }
         };
 
-        // Local demo mode starts with simulated devices. MongoDB mode only
-        // reports spheres detected by actual ingested readings.
-        if mongo.is_none() {
-            heap::seed_detected(&mut runtime);
-        }
-
         Ok(Self {
             seen: Arc::new(Mutex::new(HashSet::new())),
             closed: Arc::new(Mutex::new(HashMap::new())),
@@ -105,9 +100,12 @@ impl AppState {
     }
 
     fn heap(&self) -> Result<std::sync::MutexGuard<'_, HeapRuntime>, ApiError> {
-        self.heap
-            .lock()
-            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "heap state lock poisoned"))
+        self.heap.lock().map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "heap state lock poisoned",
+            )
+        })
     }
 
     /// Keep a local recovery copy and write the active heap state to Atlas.
@@ -118,7 +116,10 @@ impl AppState {
         let snapshot = { self.heap()?.clone() };
         let local_saved = store::save(&self.state_path, &snapshot);
         if !local_saved && self.mongo.is_none() {
-            return Err(error(StatusCode::SERVICE_UNAVAILABLE, "could not save batch state"));
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not save batch state",
+            ));
         }
         if let Some(database) = &self.mongo {
             database
@@ -126,7 +127,10 @@ impl AppState {
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "MongoDB state persistence failed");
-                    error(StatusCode::SERVICE_UNAVAILABLE, "could not save batch state")
+                    error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "could not save batch state",
+                    )
                 })?;
         }
         Ok(())
@@ -156,25 +160,74 @@ struct BatchQuery {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    #[serde(alias = "node_id")]
     node_id: String,
+    #[serde(default, alias = "slot_id", alias = "position_id")]
+    slot_id: Option<String>,
     seq: u64,
-    moisture: Option<f64>,
-    temperature: Option<f64>,
+    #[serde(flatten)]
+    telemetry: SensorTelemetry,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IngestRequest {
+struct BatchIngestRequest {
+    #[serde(alias = "schema_version")]
     schema_version: u32,
+    #[serde(alias = "batch_id")]
     batch_id: String,
+    #[serde(default, alias = "yard_id")]
+    yard_id: Option<String>,
+    #[serde(default, alias = "crop_mode")]
+    crop_mode: Option<String>,
     snapshots: Vec<Snapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SingleIngestRequest {
+    #[serde(alias = "schema_version")]
+    schema_version: u32,
+    #[serde(alias = "batch_id")]
+    batch_id: String,
+    #[serde(default, alias = "yard_id")]
+    yard_id: Option<String>,
+    #[serde(default, alias = "crop_mode")]
+    crop_mode: Option<String>,
+    #[serde(flatten)]
+    snapshot: Snapshot,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IngestPayload {
+    Batch(BatchIngestRequest),
+    Single(SingleIngestRequest),
+}
+
+impl IngestPayload {
+    fn into_batch(self) -> BatchIngestRequest {
+        match self {
+            Self::Batch(payload) => payload,
+            Self::Single(payload) => BatchIngestRequest {
+                schema_version: payload.schema_version,
+                batch_id: payload.batch_id,
+                yard_id: payload.yard_id,
+                crop_mode: payload.crop_mode,
+                snapshots: vec![payload.snapshot],
+            },
+        }
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     if let Some(database) = &state.mongo {
         database.ping().await.map_err(|err| {
             tracing::error!(error = %err, "MongoDB health check failed");
-            error(StatusCode::SERVICE_UNAVAILABLE, "MongoDB Atlas is unavailable")
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MongoDB Atlas is unavailable",
+            )
         })?;
     }
     Ok(Json(json!({
@@ -379,8 +432,16 @@ async fn demo_action(
 
 async fn ingest(
     State(state): State<AppState>,
-    Json(payload): Json<IngestRequest>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestPayload>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !ingest_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid sensor gateway token",
+        ));
+    }
+    let payload = payload.into_batch();
     if payload.schema_version != 1 {
         return Err(error(StatusCode::BAD_REQUEST, "unsupported schema_version"));
     }
@@ -394,32 +455,79 @@ async fn ingest(
         ));
     }
 
-    if payload.snapshots.iter().any(|snapshot| snapshot.node_id.trim().is_empty()) {
+    if payload.snapshots.iter().any(|snapshot| {
+        snapshot.node_id.trim().is_empty()
+            || snapshot
+                .slot_id
+                .as_deref()
+                .is_some_and(|slot| slot.trim().is_empty())
+    }) {
         return Err(error(StatusCode::BAD_REQUEST, "node_id is required"));
     }
+    if payload
+        .snapshots
+        .iter()
+        .any(|snapshot| snapshot.telemetry.clock_hours_remaining.is_some())
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "clock_hours_remaining must stay null until the model is validated",
+        ));
+    }
+    if payload.snapshots.iter().any(|snapshot| {
+        let telemetry = &snapshot.telemetry;
+        !within(telemetry.temperature_c, -40.0, 125.0)
+            || !within(telemetry.humidity_pct, 0.0, 100.0)
+            || !within(telemetry.moisture_wet_basis_pct, 0.0, 100.0)
+            || !within(telemetry.moisture_dry_basis_pct, 0.0, 100.0)
+            || !within(telemetry.battery_v, 0.0, 6.0)
+            || !within(telemetry.edge_risk_index, 0.0, 100.0)
+            || telemetry
+                .rssi_dbm
+                .is_some_and(|value| !(-127..=0).contains(&value))
+            || snapshot.node_id.len() > 128
+            || snapshot
+                .slot_id
+                .as_ref()
+                .is_some_and(|slot| slot.len() > 64)
+    }) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "telemetry value is outside the accepted range",
+        ));
+    }
+
+    tracing::info!(yard_id = ?payload.yard_id, crop_mode = ?payload.crop_mode, snapshots = payload.snapshots.len(), "received gateway ingest batch");
 
     let mut accepted = 0usize;
     let mut duplicates = 0usize;
     let mut unknown = 0usize;
     let mut accepted_snapshots = Vec::new();
     for snapshot in &payload.snapshots {
+        let position_id = snapshot.slot_id.as_deref().unwrap_or(&snapshot.node_id);
+        let mut telemetry = snapshot.telemetry.clone();
+        let device_id = snapshot.node_id.as_str();
+        telemetry.hardware_id = Some(snapshot.node_id.clone());
         let inserted = if let Some(database) = &state.mongo {
             database
                 .store_reading(
                     &payload.batch_id,
-                    &snapshot.node_id,
+                    position_id,
+                    device_id,
                     snapshot.seq,
-                    snapshot.moisture,
-                    snapshot.temperature,
+                    telemetry.clone(),
                     heap::now_ms(),
                 )
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "MongoDB reading persistence failed");
-                    error(StatusCode::SERVICE_UNAVAILABLE, "could not save sensor reading")
+                    error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "could not save sensor reading",
+                    )
                 })?
         } else {
-            let key = format!("{}:{}:{}", payload.batch_id, snapshot.node_id, snapshot.seq);
+            let key = format!("{}:{}:{}", payload.batch_id, device_id, snapshot.seq);
             state
                 .seen
                 .lock()
@@ -431,8 +539,8 @@ async fn ingest(
             duplicates += 1;
         } else {
             accepted += 1;
-            if heap::node_exists(&snapshot.node_id) {
-                accepted_snapshots.push(snapshot);
+            if heap::node_exists(position_id) {
+                accepted_snapshots.push((snapshot, position_id.to_string(), telemetry));
             } else {
                 unknown += 1;
             }
@@ -443,14 +551,8 @@ async fn ingest(
     let mut stored = 0usize;
     {
         let mut runtime = state.heap()?;
-        for reading in accepted_snapshots {
-            if heap::record_reading(
-                &mut runtime,
-                &reading.node_id,
-                reading.seq,
-                reading.moisture,
-                reading.temperature,
-            ) {
+        for (reading, position_id, telemetry) in accepted_snapshots {
+            if heap::record_reading(&mut runtime, &position_id, reading.seq, telemetry) {
                 stored += 1;
             }
         }
@@ -470,6 +572,25 @@ async fn ingest(
             "schemaVersion": payload.schema_version
         })),
     ))
+}
+
+/// Optional shared secret for gateway uploads. Configure before connecting a
+/// physical hub; local development remains easy when the variable is unset.
+fn ingest_authorized(headers: &HeaderMap) -> bool {
+    let Some(expected) = std::env::var("SAFEHEAP_INGEST_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return true;
+    };
+    headers
+        .get("x-safeheap-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| provided == expected)
+}
+
+fn within(value: Option<f64>, min: f64, max: f64) -> bool {
+    value.is_none_or(|value| value.is_finite() && (min..=max).contains(&value))
 }
 
 async fn close_batch(
@@ -502,7 +623,10 @@ async fn close_batch(
             .await
             .map_err(|err| {
                 tracing::error!(error = %err, "MongoDB certificate persistence failed");
-                error(StatusCode::SERVICE_UNAVAILABLE, "could not save certificate record")
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not save certificate record",
+                )
             })?;
     }
 
@@ -596,10 +720,29 @@ async fn main() {
         );
     }
 
-    // The production website is served from this same origin, and Vite proxies
-    // local development API requests. Do not expose write endpoints to every
-    // origin through a permissive CORS policy.
-    let app = app.layer(TraceLayer::new_for_http());
+    // Same-origin hosting works without CORS. For a separate Vercel frontend,
+    // allow only its exact origin(s), supplied as comma-separated values.
+    let allowed_origins = std::env::var("SAFEHEAP_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| match origin.parse::<HeaderValue>() {
+            Ok(value) => Some(value),
+            Err(err) => {
+                tracing::warn!(origin, error = %err, "ignoring invalid CORS origin");
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let app = app
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(allowed_origins))
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([header::CONTENT_TYPE]),
+        )
+        .layer(TraceLayer::new_for_http());
 
     let port = std::env::var("SAFEHEAP_PORT")
         .or_else(|_| std::env::var("PORT"))

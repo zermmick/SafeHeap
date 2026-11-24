@@ -1,13 +1,10 @@
 //! MongoDB Atlas persistence for the active batch.
 
 use futures_util::TryStreamExt;
-use mongodb::{
-    Client, Collection, Database,
-    bson::doc,
-};
+use mongodb::{Client, Collection, Database, bson::doc};
 use serde::{Deserialize, Serialize};
 
-use crate::heap::{self, HeapRuntime};
+use crate::heap::{self, HeapRuntime, SensorTelemetry};
 
 const STATE_VERSION: u32 = 1;
 
@@ -35,9 +32,13 @@ struct ReadingDocument {
     id: String,
     batch_id: String,
     node_id: String,
+    #[serde(default)]
+    device_id: String,
     seq: u64,
     moisture: Option<f64>,
     temperature: Option<f64>,
+    #[serde(default)]
+    telemetry: SensorTelemetry,
     received_at_ms: i64,
 }
 
@@ -52,14 +53,16 @@ struct ClosedBatchDocument {
 
 impl MongoStore {
     pub async fn connect(uri: &str, database_name: &str) -> Result<Self, String> {
-        let client = Client::with_uri_str(uri)
-            .await
-            .map_err(|_| "MongoDB URI was rejected; check the Atlas connection string".to_string())?;
+        let client = Client::with_uri_str(uri).await.map_err(|_| {
+            "MongoDB URI was rejected; check the Atlas connection string".to_string()
+        })?;
         let database = client.database(database_name);
         database
             .run_command(doc! { "ping": 1 })
             .await
-            .map_err(|_| "MongoDB Atlas ping failed; check the database user and network access".to_string())?;
+            .map_err(|_| {
+                "MongoDB Atlas ping failed; check the database user and network access".to_string()
+            })?;
 
         Ok(Self {
             database: database.clone(),
@@ -73,7 +76,9 @@ impl MongoStore {
         self.database
             .run_command(doc! { "ping": 1 })
             .await
-            .map_err(|_| "MongoDB Atlas ping failed; check the database user and network access".to_string())?;
+            .map_err(|_| {
+                "MongoDB Atlas ping failed; check the database user and network access".to_string()
+            })?;
         Ok(())
     }
 
@@ -115,14 +120,12 @@ impl MongoStore {
                 continue;
             }
             let previous_seq = runtime.readings.get(&reading.node_id).map(|item| item.seq);
+            let mut telemetry = reading.telemetry;
+            telemetry.moisture_wet_basis_pct =
+                telemetry.moisture_wet_basis_pct.or(reading.moisture);
+            telemetry.temperature_c = telemetry.temperature_c.or(reading.temperature);
             if previous_seq.is_none_or(|seq| reading.seq >= seq)
-                && heap::record_reading(
-                    runtime,
-                    &reading.node_id,
-                    reading.seq,
-                    reading.moisture,
-                    reading.temperature,
-                )
+                && heap::record_reading(runtime, &reading.node_id, reading.seq, telemetry)
             {
                 if let Some(latest) = runtime.readings.get_mut(&reading.node_id) {
                     latest.at_ms = reading.received_at_ms;
@@ -136,29 +139,28 @@ impl MongoStore {
         &self,
         batch_id: &str,
         node_id: &str,
+        device_id: &str,
         seq: u64,
-        moisture: Option<f64>,
-        temperature: Option<f64>,
+        telemetry: SensorTelemetry,
         received_at_ms: i64,
     ) -> Result<bool, String> {
-        let id = format!("{batch_id}:{node_id}:{seq}");
+        let id = format!("{batch_id}:{device_id}:{seq}");
         let reading = ReadingDocument {
             id: id.clone(),
             batch_id: batch_id.to_string(),
             node_id: node_id.to_string(),
+            device_id: device_id.to_string(),
             seq,
-            moisture,
-            temperature,
+            moisture: telemetry.moisture_wet_basis_pct,
+            temperature: telemetry.temperature_c,
+            telemetry,
             received_at_ms,
         };
         let update = mongodb::bson::to_document(&reading)
             .map_err(|_| "could not encode MongoDB reading".to_string())?;
         let result = self
             .readings
-            .update_one(
-                doc! { "_id": id },
-                doc! { "$setOnInsert": update },
-            )
+            .update_one(doc! { "_id": id }, doc! { "$setOnInsert": update })
             .upsert(true)
             .await
             .map_err(|_| "MongoDB reading write failed".to_string())?;

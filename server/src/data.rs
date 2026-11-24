@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::heap::{CollectionSummary, SphereNode, TotemCommand};
+use crate::heap::{CollectionSummary, MeshGeometry, SphereNode, TotemCommand};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -95,8 +95,10 @@ pub struct BatchResponse {
     pub nodes: Vec<SphereNode>,
     pub totem: TotemCommand,
     pub collection: CollectionSummary,
+    /// Physical host-sphere geometry and the 1 m connectivity check.
+    pub mesh: MeshGeometry,
     pub curve: Vec<Point>,
-    pub risk: u32,
+    pub risk: Option<u32>,
     pub mode: &'static str,
 }
 
@@ -110,11 +112,8 @@ pub fn batch(mode: Mode) -> Batch {
         started: "20 Nov 2026, 06:40",
         weight_kg: 6000,
         nodes: 30,
-        hash: "8f3c 2a71 9d04 b6e8 4c17 0a52 d9f1 a91e",
-        calibration: match mode {
-            Mode::Copra => "CAL-COPRA-2026-11-A",
-            Mode::Peat => "CAL-PEAT-2026-11-A",
-        },
+        hash: "Not generated",
+        calibration: "Not reported by hardware",
     }
 }
 
@@ -220,17 +219,6 @@ pub fn curve(mode: Mode) -> Vec<Point> {
         .collect()
 }
 
-pub fn risk(zones: &[Zone]) -> u32 {
-    if zones.iter().any(|z| matches!(z.status, Status::Red)) {
-        return 78;
-    }
-    let watches = zones
-        .iter()
-        .filter(|z| matches!(z.status, Status::Watch))
-        .count() as u32;
-    (10 + watches * 12).min(94)
-}
-
 pub fn response(
     mode: Mode,
     wet: bool,
@@ -239,13 +227,25 @@ pub fn response(
     collection: CollectionSummary,
 ) -> BatchResponse {
     let zones = zones(mode, wet);
+    let reported_risk: Vec<f64> = nodes
+        .iter()
+        .filter_map(|node| node.telemetry.as_ref()?.edge_risk_index)
+        .filter(|value| value.is_finite())
+        .collect();
+    let risk = if reported_risk.is_empty() {
+        None
+    } else {
+        let mean = reported_risk.iter().sum::<f64>() / reported_risk.len() as f64;
+        Some(mean.round().clamp(0.0, 100.0) as u32)
+    };
     BatchResponse {
         batch: batch(mode),
-        risk: risk(&zones),
+        risk,
         zones,
         nodes,
         totem,
         collection,
+        mesh: crate::heap::mesh(),
         curve: curve(mode),
         mode: mode.as_str(),
     }

@@ -13,6 +13,15 @@
 The current setup is a prototype: sphere layout and drying curve are sample
 data, and it does not yet estimate validated time to microbial danger.
 
+Before connecting a physical ESP32 hub, add a long random
+`SAFEHEAP_INGEST_TOKEN` secret to the Render service environment. The hub must
+send it in the `x-safeheap-token` header when posting `/api/ingest`. If it is
+unset, the ingest route accepts unauthenticated uploads.
+
+Note that Vercel can only host the static website build. The Rust API and its
+Atlas connection must run somewhere that executes a server process, such as
+Render; see [section 4](#4-optional-host-the-website-on-vercel).
+
 ## 1. Create the Atlas database
 
 1. Create a MongoDB Atlas project and cluster.
@@ -28,10 +37,11 @@ data, and it does not yet estimate validated time to microbial danger.
 
 ## 2. Put the project in GitHub
 
-Render deploys from a GitHub repository. This workspace currently has no Git
-repository or remote configured. Create a private repository for the app and
-push the source files, including `Dockerfile` and `render.yaml`. Do not commit
-`.env`, Atlas credentials, generated build folders, or `SafeHeap.zip`.
+Render (and Vercel) deploy from a GitHub repository. This workspace currently
+has no Git repository or remote. Create a private repository for the app and
+push the source files, including `Dockerfile`, `render.yaml` and
+`web/vercel.json`. Do not commit `.env`, Atlas credentials, generated build
+folders, or `SafeHeap.zip`.
 
 ## 3. Create the hosted app
 
@@ -49,7 +59,49 @@ after 15 minutes without requests, take about a minute to wake, and lose local
 files on restart. Atlas remains the durable copy. Choose a paid always-on plan
 if the dashboard needs to respond without a cold start.
 
-## 4. Confirm it is connected
+### Keep the free service awake
+
+`.github/workflows/keepalive.yml` pings `/api/health` every 10 minutes from
+GitHub Actions, which keeps a free Render service from sleeping during a demo
+day at no cost. It needs one repository variable: **Settings → Secrets and
+variables → Actions → Variables → New repository variable**, name
+`SAFEHEAP_API_URL`, value the service origin such as
+`https://safeheap.onrender.com` (no trailing `/api`). Run it once by hand from
+the Actions tab to confirm it reports the health payload.
+
+The ping is best effort: GitHub can delay scheduled runs under load, scheduled
+workflows stop after 60 days without repository activity, and a free service is
+capped at 750 instance hours a month. If the UI still catches a cold start, it
+shows a **Waking up** panel with a countdown and retries itself every 5 seconds
+for up to 90 seconds before reporting the API as offline.
+
+## 4. Optional: host the website on Vercel
+
+Vercel serves only the built website. It cannot run the Rust API or hold the
+Atlas connection string, so keep the Render service from section 3 as the API
+and put the TypeScript frontend on Vercel in front of it.
+
+1. In Vercel, choose **Add New → Project** and import the same GitHub repository.
+2. Set **Root Directory** to `web`. Vercel reads `web/vercel.json`, which pins
+   the Vite framework, `bun install --frozen-lockfile`, `bun run build` and the
+   `dist` output directory, so the dashboard does not need those settings.
+3. Edit the `rewrites` destination in `web/vercel.json` if your Render URL is
+   not `https://safeheap.onrender.com`. The rewrite proxies `/api/*` from the
+   Vercel domain to the Render service, so the browser keeps using same-origin
+   `/api` calls and no CORS layer or API URL is exposed in the frontend.
+4. Deploy, then open `https://<project>.vercel.app` and `.../api/health`. The
+   health response must still report `"storage":"mongodb"`; it is being served
+   by Render, not by Vercel.
+
+Keep `MONGODB_URI` only in Render's environment settings. Nothing in `web/`
+needs an Atlas value, and no `VITE_*` variable should hold a secret.
+
+Render's free plan sleeps after 15 minutes without traffic, so the first request
+from Vercel after a quiet period can take about a minute. The dataset is small,
+so proxy latency through the rewrite is negligible; move the API to an
+always-on plan if the cold start matters during a demo.
+
+## 5. Confirm it is connected
 
 Open these paths on the deployed app:
 
@@ -65,9 +117,9 @@ In Atlas Data Explorer, the API creates these collections when first used:
 
 ## Local development
 
-Copy `.env.example` to `.env`. Leave `MONGODB_URI` unset to use the local JSON
-snapshot, or add your private Atlas connection string for local testing. Start
-the API in `server/` with `cargo run`; start the website in `web/` with
+From `server/`, copy `..\.env.example` to `.env`. Leave `MONGODB_URI` unset to
+use the local JSON snapshot, or add your private Atlas connection string for
+local testing. Start the API with `cargo run`; start the website in `web/` with
 `bun run dev`. The website's Vite server forwards `/api` to the local Rust API.
 
 Never put the Atlas URI in `web/`, a `VITE_*` variable, browser code, or a

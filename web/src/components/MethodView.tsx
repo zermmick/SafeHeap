@@ -4,21 +4,21 @@ const STEPS = [
   {
     n: "01",
     title: "Sense both air and kernel",
-    body: "An SHT4x reads the interstitial air. Four copper pads behind the shell read the dielectric shift of whatever presses against it, and reject a face that is only an air gap.",
+    body: "The planned ESP32-C3 sphere uses an SHT4x and four copper pads. The hardware and its readings are not connected to this website yet.",
   },
   {
     n: "02",
-    title: "Decide on the edge",
-    body: "The ESP32 converts wet to dry basis, runs a copra isotherm, and combines it with contact time and temperature. The answer is a zone colour and a risk index — no cloud round trip.",
+    title: "Decide at the hub",
+    body: "The target design sends sphere packets over ESP-NOW to an ESP32-C3 hub. Local decisions and alerts must continue when the internet is unavailable; this firmware path is still to be built and field-tested.",
   },
   {
     n: "03",
     title: "Record and hand over",
-    body: "The gateway keeps an offline log, drives the yard board, and syncs a hash-chained batch record. The exporter gets a curve and a PDF they can check.",
+    body: "The current Rust API runs on Render and stores records in Atlas. Offline hub logging and buyer-verifiable signatures are planned, not yet implemented.",
   },
 ];
 
-const ARCH = ["Sensor sphere", "ESP-NOW LR", "Edge gateway", "Rust API", "TypeScript portal"];
+const ARCH = ["ESP32-C3 sphere · planned", "ESP-NOW · planned", "ESP32-C3 hub · planned", "Rust API · Render", "Atlas + website"];
 
 export default function MethodView({ mode }: { mode: Mode }) {
   const target = mode === "copra" ? "6–7% wb" : "15–18% wb";
@@ -31,8 +31,7 @@ export default function MethodView({ mode }: { mode: Mode }) {
           <p className="eyebrow">The method · {mode === "copra" ? "copra" : "coco peat"} profile</p>
           <h1>The safety loop stays in the yard.</h1>
           <p className="lede">
-            SafeHeap is not a dashboard that happens to have sensors. It is a local control loop: the sphere, the
-            gateway and the traffic light keep working when the internet does not.
+            SafeHeap is designed for local alerts when the internet is down. The current software prototype is cloud-connected; the physical sphere and hub are not yet integrated.
           </p>
           <div className="method-facts">
             <span><b>{target}</b> target band</span>
@@ -66,10 +65,10 @@ export default function MethodView({ mode }: { mode: Mode }) {
       <section className="panel arch-panel">
         <div className="panel-head">
           <div>
-            <h2>One flow, two modes</h2>
-            <p>The same payload runs copra or coco peat; only the thresholds and the clock change.</p>
+            <h2>Cloud is running; hardware is next</h2>
+            <p>The Render API and Atlas are connected. The hub-to-cloud telemetry path still needs firmware and integration.</p>
           </div>
-          <span className="pill green">Offline-first</span>
+          <span className="pill amber">Hardware pending</span>
         </div>
         <div className="arch-row">
           {ARCH.map((a, i) => (
@@ -80,8 +79,7 @@ export default function MethodView({ mode }: { mode: Mode }) {
           ))}
         </div>
         <p className="fineprint">
-          Alerts: local Wi-Fi board + gateway. Records: batched JSON to Firebase Spark, or a phone hotspot at the end
-          of the batch. The PDF is generated in the browser.
+          Current records use the Rust API and MongoDB Atlas. The printable process record is a prototype and does not have a gateway signature yet.
         </p>
       </section>
 
@@ -89,10 +87,9 @@ export default function MethodView({ mode }: { mode: Mode }) {
         <article className="panel">
           <h2>What this prototype does</h2>
           <ul className="ticks">
-            <li>Renders nine zones from a mock batch of 30 spheres</li>
-            <li>Separates air-gap faces from real contact in the payload</li>
-            <li>Switches copra and coco-peat thresholds</li>
-            <li>Produces a printable batch record with a chain head</li>
+            <li>Shows a sample 30-position 3D lattice and demo controls</li>
+            <li>Connects the website to the Rust API and Atlas</li>
+            <li>Prints a process-record preview</li>
           </ul>
         </article>
         <article className="panel">
@@ -100,8 +97,9 @@ export default function MethodView({ mode }: { mode: Mode }) {
           <ul className="crosses">
             <li>No laboratory aflatoxin result</li>
             <li>No “germination in N hours” countdown</li>
-            <li>No field-calibrated dielectric constants yet</li>
-            <li>No cellular, IVR or cloud AI in the MVP</li>
+            <li>No physical sensor or hub is connected yet</li>
+            <li>No gateway signature or offline record chain is verified yet</li>
+            <li>No field-calibrated dielectric constants or danger countdown</li>
           </ul>
         </article>
       </section>

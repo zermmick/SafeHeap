@@ -11,10 +11,10 @@ interface Props {
 }
 
 const COUNTERS: Array<{ key: keyof CollectionSummary; label: string; hint: string }> = [
-  { key: "expected", label: "Expected", hint: "registered" },
-  { key: "detected", label: "Detected", hint: "heard recently" },
-  { key: "collected", label: "Collected", hint: "recovered" },
-  { key: "left", label: "Left", hint: "still in heap" },
+  { key: "expected", label: "Planned", hint: "lattice slots" },
+  { key: "detected", label: "Reported", hint: "has sent data" },
+  { key: "collected", label: "Collected", hint: "recovery logged" },
+  { key: "left", label: "Uncollected", hint: "planned minus collected" },
 ];
 
 function shortTime(ms: number | null): string {
@@ -44,7 +44,7 @@ export default function RecoveryPanel({
     event.preventDefault();
     const id = scan.trim().toUpperCase();
     if (!id) {
-      setError("Scan or type a sphere ID first.");
+      setError("Enter a sphere ID first.");
       return;
     }
     const node = nodes.find((item) => item.id === id);
@@ -58,7 +58,7 @@ export default function RecoveryPanel({
     }
     setError("");
     setScan("");
-    onCollect(id, "QR");
+    onCollect(id, "MANUAL");
   }
 
   return (
@@ -66,7 +66,7 @@ export default function RecoveryPanel({
       <div className="panel-head compact">
         <div>
           <h2>Sphere recovery</h2>
-          <p>Expected · detected · collected · left</p>
+          <p>Planned · reported · collected · uncollected</p>
         </div>
         <span className={`pill ${collection.left === 0 ? "green" : "amber"}`}>
           {collection.left === 0 ? "All recovered" : `${collection.left} left`}
@@ -87,7 +87,7 @@ export default function RecoveryPanel({
       </div>
 
       <form className="scan-form" onSubmit={submit}>
-        <label htmlFor="scan">Scan QR / tap NFC</label>
+        <label htmlFor="scan">Log a recovered sphere</label>
         <div className="scan-row">
           <input
             id="scan"
@@ -133,7 +133,7 @@ export default function RecoveryPanel({
       )}
 
       <p className="fineprint">
-        Collection is physical recovery, tracked separately from raking. Positions stay assigned lattice slots, not live
+        Collection is logged manually and tracked separately from raking. Positions stay assigned lattice slots, not live
         locations.
       </p>
     </section>

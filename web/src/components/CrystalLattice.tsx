@@ -1,18 +1,25 @@
-import { Suspense, useMemo, useRef } from "react";
-import { Canvas, useFrame, type ThreeEvent } from "@react-three/fiber";
-import { ContactShadows, Edges, Html, OrbitControls, RoundedBox, Text } from "@react-three/drei";
+import { Suspense, useEffect, useMemo, useRef } from "react";
+import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
+import { Billboard, ContactShadows, Edges, Html, OrbitControls, RoundedBox, Text } from "@react-three/drei";
 import * as THREE from "three";
 import type { SphereNode, TotemCommand, Zone } from "../data";
 
 export type Layer = "all" | "surface" | "mid" | "bottom";
-export type NodeState = "stable" | "risk" | "critical" | "drying";
+export type NodeState = "unknown" | "stable" | "risk" | "critical" | "drying";
 
 const SOLID = {
   green: "#22C55E",
   yellow: "#EAB308",
   orange: "#F97316",
   red: "#EF4444",
+  unknown: "#98A2A0",
 };
+
+/** Overview framing used when nothing is selected. */
+const OVERVIEW_POSITION = new THREE.Vector3(9.6, 8.9, 11.2);
+const OVERVIEW_TARGET = new THREE.Vector3(0, 1.9, 0);
+/** How close the camera parks to an inspected sphere, in scene units. */
+const FOCUS_DISTANCE = 4.3;
 
 export function nodeLayer(node: SphereNode): Exclude<Layer, "all"> {
   if (node.layer === "SURFACE") return "surface";
@@ -27,6 +34,7 @@ export function nodeLayerLabel(node: SphereNode): string {
 }
 
 export function nodeState(node: SphereNode): NodeState {
+  if (!node.simulated && (!node.detected || node.telemetry?.moistureWetBasisPct == null)) return "unknown";
   if (node.riskLevel === "NORMAL") return "stable";
   if (node.raked) return "drying";
   return node.riskLevel === "CRITICAL" ? "critical" : "risk";
@@ -35,6 +43,7 @@ export function nodeState(node: SphereNode): NodeState {
 export function nodeColor(node: SphereNode): string {
   const state = nodeState(node);
   if (state === "stable") return SOLID.green;
+  if (state === "unknown") return SOLID.unknown;
   if (state === "drying") return node.riskLevel === "CRITICAL" ? SOLID.red : SOLID.yellow;
   if (state === "critical") return SOLID.red;
   return SOLID.orange;
@@ -42,27 +51,44 @@ export function nodeColor(node: SphereNode): string {
 
 export function nodeWord(node: SphereNode): string {
   const state = nodeState(node);
-  if (state === "stable") return "Stable";
+  if (node.simulated) {
+    if (state === "stable") return "Demo sample";
+    if (state === "drying") return "Demo rake recorded";
+    return state === "critical" ? "Demo critical" : "Demo watch";
+  }
+  if (state === "stable") return "Within prototype band";
+  if (state === "unknown") return "Awaiting moisture";
   if (state === "drying") return "Raked · drying";
-  if (state === "critical") return "Critical";
-  return "Needs raking";
+  if (state === "critical") return "Prototype critical line";
+  return "Prototype watch line";
 }
+
+/** Only a short, stationary press counts as a tap, so orbiting never selects. */
+const TAP_MS = 550;
+const TAP_PX = 7;
+/**
+ * Overlapping spheres all receive the same pointerup, and React Three Fiber
+ * runs them nearest-first. Claim the native event on the first (nearest) hit so
+ * a sphere hidden behind the one under your finger can never take the tap.
+ */
+const claimedTaps = new WeakSet<Event>();
 
 function LatticeNode({
   node,
   selected,
-  onSelect,
+  onPick,
   pingAt,
 }: {
   node: SphereNode;
   selected: boolean;
-  onSelect: (id: string) => void;
+  onPick: (id: string) => void;
   pingAt: number | null;
 }) {
   const body = useRef<THREE.Group>(null);
   const halo = useRef<THREE.MeshBasicMaterial>(null);
   const hoverRing = useRef<THREE.MeshBasicMaterial>(null);
   const ripple = useRef<THREE.Mesh>(null);
+  const press = useRef<{ x: number; y: number; at: number } | null>(null);
   const state = nodeState(node);
   const color = nodeColor(node);
   const alerting = state === "risk" || state === "critical";
@@ -71,7 +97,7 @@ function LatticeNode({
     const t = clock.getElapsedTime();
     if (body.current) {
       const pulse = alerting ? 1.15 + Math.sin(t * 4.2) * 0.15 : 1;
-      body.current.scale.setScalar(pulse * (selected ? 1.14 : 1));
+      body.current.scale.setScalar(pulse * (selected ? 1.3 : 1));
     }
     if (halo.current) {
       halo.current.opacity = 0.16 + (Math.sin(t * 4.2) + 1) * 0.07;
@@ -92,21 +118,36 @@ function LatticeNode({
     }
   });
 
-  const select = (event: ThreeEvent<MouseEvent>) => {
-    event.stopPropagation();
-    onSelect(node.id);
-  };
-
   return (
     <group position={node.position}>
       <group ref={body}>
         <mesh
-          onClick={select}
+          onPointerDown={(event: ThreeEvent<PointerEvent>) => {
+            event.stopPropagation();
+            press.current = {
+              x: event.nativeEvent.clientX,
+              y: event.nativeEvent.clientY,
+              at: Date.now(),
+            };
+          }}
+          onPointerUp={(event: ThreeEvent<PointerEvent>) => {
+            const started = press.current;
+            press.current = null;
+            if (!started || Date.now() - started.at > TAP_MS) return;
+            const moved = Math.hypot(event.nativeEvent.clientX - started.x, event.nativeEvent.clientY - started.y);
+            if (moved > TAP_PX) return;
+            event.stopPropagation();
+            if (claimedTaps.has(event.nativeEvent)) return;
+            claimedTaps.add(event.nativeEvent);
+            // Tapping the inspected sphere again returns to the yard view.
+            onPick(selected ? "" : node.id);
+          }}
           onPointerOver={(event) => {
             event.stopPropagation();
             document.body.style.cursor = "pointer";
           }}
           onPointerOut={() => {
+            press.current = null;
             document.body.style.cursor = "auto";
           }}
           castShadow
@@ -115,7 +156,7 @@ function LatticeNode({
           <meshStandardMaterial
             color={color}
             emissive={color}
-            emissiveIntensity={alerting ? 0.95 : selected ? 0.55 : 0.26}
+            emissiveIntensity={alerting ? 0.95 : selected ? 0.8 : 0.26}
             roughness={0.3}
             metalness={0.1}
           />
@@ -127,6 +168,15 @@ function LatticeNode({
           </mesh>
         )}
       </group>
+
+      {selected && (
+        <Billboard>
+          <mesh raycast={() => {}}>
+            <ringGeometry args={[0.5, 0.56, 48]} />
+            <meshBasicMaterial color="#ffffff" transparent opacity={0.9} depthWrite={false} />
+          </mesh>
+        </Billboard>
+      )}
 
       <mesh ref={ripple} raycast={() => {}} visible={false}>
         <sphereGeometry args={[0.46, 16, 16]} />
@@ -145,9 +195,24 @@ function LatticeNode({
         />
       </mesh>
 
-      {(selected || alerting) && (
-        <Html position={[0, 0.78, 0]} center distanceFactor={11} zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
-          <div className={`node-label ${state} ${selected ? "selected" : ""}`}>
+      {node.host && (
+        <>
+          <mesh rotation-x={-Math.PI / 2} position={[0, 0.035 - node.position[1], 0]} raycast={() => {}}>
+            <ringGeometry args={[0.74, 0.86, 48]} />
+            <meshBasicMaterial color="#1F4D3A" transparent opacity={0.55} depthWrite={false} side={THREE.DoubleSide} />
+          </mesh>
+          <Html position={[0, -0.72, 0]} center zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
+            <div className="node-label host">
+              <b>HOST · {node.id}</b>
+              <span>anchor · 0 cm</span>
+            </div>
+          </Html>
+        </>
+      )}
+
+      {!selected && alerting && (
+        <Html position={[0, 0.86, 0]} center distanceFactor={11} zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
+          <div className={`node-label ${state}`}>
             <b>{node.id}</b>
             <span>{nodeWord(node)}</span>
           </div>
@@ -155,6 +220,78 @@ function LatticeNode({
       )}
     </group>
   );
+}
+
+interface OrbitControlsHandle {
+  target: THREE.Vector3;
+  update: () => void;
+  addEventListener: (type: "start" | "end", handler: () => void) => void;
+  removeEventListener: (type: "start" | "end", handler: () => void) => void;
+}
+
+/**
+ * Flies the camera to the inspected sphere and back out again. The animation
+ * is abandoned the moment the visitor drags, so orbiting is never fought.
+ */
+function CameraRig({ focus }: { focus: SphereNode | null }) {
+  const camera = useThree((state) => state.camera);
+  const controls = useThree((state) => state.controls) as unknown as OrbitControlsHandle | null;
+  const focusRef = useRef<SphereNode | null>(focus);
+  const animation = useRef<{
+    from: THREE.Vector3;
+    to: THREE.Vector3;
+    fromTarget: THREE.Vector3;
+    toTarget: THREE.Vector3;
+    t: number;
+  } | null>(null);
+  const focusId = focus?.id ?? "";
+
+  // Keep the latest node data without restarting the flight on every poll.
+  focusRef.current = focus;
+
+  useEffect(() => {
+    if (!controls) return;
+    const handler = () => {
+      animation.current = null;
+    };
+    controls.addEventListener("start", handler);
+    return () => controls.removeEventListener("start", handler);
+  }, [controls]);
+
+  useEffect(() => {
+    if (!controls) return;
+    const node = focusRef.current;
+    const toTarget = node ? new THREE.Vector3(...node.position) : OVERVIEW_TARGET.clone();
+    let to: THREE.Vector3;
+    if (node) {
+      const direction = camera.position.clone().sub(toTarget);
+      if (direction.y < 0.32) direction.y = 0.32;
+      direction.normalize();
+      to = toTarget.clone().add(direction.multiplyScalar(FOCUS_DISTANCE));
+    } else {
+      to = OVERVIEW_POSITION.clone();
+    }
+    animation.current = {
+      from: camera.position.clone(),
+      to,
+      fromTarget: controls.target.clone(),
+      toTarget,
+      t: 0,
+    };
+  }, [focusId, controls, camera]);
+
+  useFrame((_, delta) => {
+    const flight = animation.current;
+    if (!flight || !controls) return;
+    flight.t = Math.min(1, flight.t + delta / 0.7);
+    const eased = flight.t < 0.5 ? 4 * flight.t ** 3 : 1 - (-2 * flight.t + 2) ** 3 / 2;
+    camera.position.lerpVectors(flight.from, flight.to, eased);
+    controls.target.lerpVectors(flight.fromTarget, flight.toTarget, eased);
+    controls.update();
+    if (flight.t >= 1) animation.current = null;
+  });
+
+  return null;
 }
 
 function LatticeBonds({ nodes, layer }: { nodes: SphereNode[]; layer: Layer }) {
@@ -171,7 +308,10 @@ function LatticeBonds({ nodes, layer }: { nodes: SphereNode[]; layer: Layer }) {
         next[axis] += 1;
         const neighbour = index.get(next.join(":"));
         if (!neighbour) continue;
-        const alerting = nodeState(node) !== "stable" || nodeState(neighbour) !== "stable";
+        const nodeStatus = nodeState(node);
+        const neighbourStatus = nodeState(neighbour);
+        const alerting = ["risk", "critical", "drying"].includes(nodeStatus)
+          || ["risk", "critical", "drying"].includes(neighbourStatus);
         (alerting ? hot : normal).push(...node.position, ...neighbour.position);
       }
     });
@@ -301,6 +441,7 @@ export default function CrystalLattice({
   pingAt: number | null;
 }) {
   const visible = layer === "all" ? nodes : nodes.filter((node) => nodeLayer(node) === layer);
+  const focus = visible.find((node) => node.id === selected) ?? null;
 
   return (
     <Canvas
@@ -338,7 +479,7 @@ export default function CrystalLattice({
             key={node.id}
             node={node}
             selected={node.id === selected}
-            onSelect={onSelect}
+            onPick={onSelect}
             pingAt={node.id === pingedId ? pingAt : null}
           />
         ))}
@@ -353,12 +494,15 @@ export default function CrystalLattice({
         />
       </Suspense>
 
+      <CameraRig focus={focus} />
+
       <OrbitControls
         makeDefault
-        target={[0, 1.9, 0]}
         enablePan={false}
-        minDistance={7.5}
-        maxDistance={24}
+        enableDamping
+        dampingFactor={0.08}
+        minDistance={1.9}
+        maxDistance={26}
         minPolarAngle={0.25}
         maxPolarAngle={Math.PI / 2.12}
       />

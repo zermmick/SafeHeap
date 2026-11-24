@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   collectNode,
   fetchBatch,
@@ -17,7 +17,7 @@ import MethodView from "./components/MethodView";
 import Certificate from "./components/Certificate";
 
 type Tab = "yard" | "worker" | "exporter" | "method";
-type LoadState = "loading" | "ready" | "error";
+type LoadState = "loading" | "ready" | "waking" | "error";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "yard", label: "Yard monitor" },
@@ -27,47 +27,89 @@ const TABS: Array<{ id: Tab; label: string }> = [
 ];
 
 const POLL_MS = 4000;
+/** A sleeping free Render instance takes about a minute to answer. */
+const WAKE_WINDOW_MS = 90_000;
+const WAKE_RETRY_MS = 5_000;
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("yard");
   const [mode, setMode] = useState<Mode>("copra");
   const [frame, setFrame] = useState(72);
-  const [selected, setSelected] = useState("C2-1");
+  const [selected, setSelected] = useState("");
   const [certOpen, setCertOpen] = useState(false);
   const [data, setData] = useState<BatchResponse | null>(null);
   const [storage, setStorage] = useState<"mongodb" | "local-json" | "unavailable" | "unknown">("unknown");
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [wakeSeconds, setWakeSeconds] = useState(0);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const wakeStartedAt = useRef<number | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
   const [collectBusy, setCollectBusy] = useState(false);
   const [ping, setPing] = useState<PingFlash | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoadState("loading");
+    // Hold the waking panel while retries run, so the connecting state does not
+    // flash on every attempt.
+    if (wakeStartedAt.current === null) setLoadState("loading");
     setError("");
 
     Promise.all([fetchBatch(mode, controller.signal), health(controller.signal)])
       .then(([next, status]) => {
+        wakeStartedAt.current = null;
+        setWakeSeconds(0);
         setData(next);
         setStorage(status.storage);
+        setUpdatedAt(Date.now());
         setLoadState("ready");
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Could not reach the API");
-        setLoadState("error");
+        // A hosted free API answers its first request after waking, which looks
+        // like a network error. Treat that window as waking, not offline.
+        if (wakeStartedAt.current === null) wakeStartedAt.current = Date.now();
+        const elapsed = Date.now() - wakeStartedAt.current;
+        setWakeSeconds(Math.round(elapsed / 1000));
+        if (elapsed < WAKE_WINDOW_MS) {
+          setLoadState("waking");
+        } else {
+          // A manual retry after this gets a fresh wake window.
+          wakeStartedAt.current = null;
+          setLoadState("error");
+        }
       });
 
     return () => controller.abort();
   }, [mode, attempt]);
 
+  // Retry on its own while the API is presumed to be waking from sleep.
+  useEffect(() => {
+    if (loadState !== "waking") return;
+    const timer = window.setTimeout(() => setAttempt((n) => n + 1), WAKE_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [loadState, attempt]);
+
+  useEffect(() => {
+    if (loadState !== "waking") return;
+    const timer = window.setInterval(() => {
+      if (wakeStartedAt.current !== null) {
+        setWakeSeconds(Math.round((Date.now() - wakeStartedAt.current) / 1000));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [loadState]);
+
   // The Rust watchdog can clear a stale raked flag on its own, so poll the heap.
   useEffect(() => {
     const timer = window.setInterval(() => {
       fetchBatch(mode)
-        .then(setData)
+        .then((next) => {
+          setData(next);
+          setUpdatedAt(Date.now());
+        })
         .catch(() => {
           // The next attempt or the polling tick retries.
         });
@@ -163,17 +205,21 @@ export default function App() {
   const statusLabel =
     loadState === "ready"
       ? storage === "mongodb"
-        ? "API + Atlas live"
+        ? data?.collection.detected
+          ? `Atlas connected · ${data.collection.detected} positions reported`
+          : "Atlas connected · awaiting hub"
         : storage === "local-json"
-          ? "API + local storage"
+          ? "Local demo · not Atlas"
           : storage === "unavailable"
             ? "Storage offline"
             : "API live"
       : loadState === "loading"
         ? "Syncing"
-        : "API offline";
+        : loadState === "waking"
+          ? "Waking up"
+          : "API offline";
   const statusTone =
-    loadState === "loading"
+    loadState === "loading" || loadState === "waking"
       ? "WATCH"
       : loadState === "error" || storage === "unavailable"
         ? "RED"
@@ -242,7 +288,7 @@ export default function App() {
               <h1>The yard board cannot reach the Rust service.</h1>
               <p className="lede">
                 Start the API with <code>cargo run --manifest-path server/Cargo.toml</code>, then retry. The UI reads
-                batches from <code>/api/batches/:id</code> and never ships hard-coded readings.
+                batch data from <code>/api/batches/:id</code>.
               </p>
               <p className="state-error">{error}</p>
               <div className="state-actions">
@@ -257,12 +303,41 @@ export default function App() {
           </div>
         )}
 
-        {loadState !== "error" && !data && (
+        {loadState === "waking" && !data && (
+          <div className="view">
+            <section className="panel state-panel state-waking" aria-live="polite">
+              <p className="eyebrow">Waking up</p>
+              <h1>The hosted API is starting after a quiet spell.</h1>
+              <p className="lede">
+                The free service sleeps when nobody is using it, and the first request after that can take about a
+                minute. Retrying every {WAKE_RETRY_MS / 1000} seconds — no need to reload.
+              </p>
+              <div className="loading-bar">
+                <i />
+              </div>
+              <p className="state-hint">
+                {wakeSeconds < 2
+                  ? "Contacting the API…"
+                  : `${wakeSeconds}s elapsed. If this passes a minute, the service may need to be restarted on the host.`}
+              </p>
+              <div className="state-actions">
+                <button className="btn btn-primary" onClick={() => setAttempt((n) => n + 1)}>
+                  Retry now
+                </button>
+                <button className="btn btn-ghost" onClick={() => setTab("method")}>
+                  Read how it works
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {loadState === "loading" && !data && (
           <div className="view">
             <section className="panel state-panel" aria-live="polite">
               <p className="eyebrow">Connecting</p>
               <h1>Loading the batch from the edge API.</h1>
-              <p className="lede">Fetching the crystal lattice, drying curve and chain head from the Rust service.</p>
+              <p className="lede">Fetching configured positions, latest sensor values and storage status from the Rust service.</p>
               <div className="loading-bar">
                 <i />
               </div>
@@ -279,6 +354,8 @@ export default function App() {
                 nodes={data.nodes}
                 totem={data.totem}
                 collection={data.collection}
+                mesh={data.mesh}
+                updatedAt={updatedAt}
                 mode={mode}
                 frame={frame}
                 risk={data.risk}
@@ -312,6 +389,7 @@ export default function App() {
               <ExporterView
                 batch={data.batch}
                 zones={data.zones}
+                nodes={data.nodes}
                 curve={data.curve}
                 mode={mode}
                 frame={frame}
@@ -333,6 +411,7 @@ export default function App() {
         <Certificate
           batch={data.batch}
           zones={data.zones}
+          nodes={data.nodes}
           mode={mode}
           risk={data.risk}
           onClose={() => setCertOpen(false)}

@@ -90,11 +90,21 @@ Type: **Fraunces** (display, warm editorial serif) + **Inter** (UI). Status is a
 
 ## Deploy
 
-This project includes a root `Dockerfile` and `render.yaml` for a single hosted
-service: the container builds the TypeScript website, runs the Rust API, and
-serves both from one address. Configure the Atlas URI as the `MONGODB_URI`
-environment variable on the host. The website never connects to Atlas directly.
-Follow [DEPLOYMENT.md](../DEPLOYMENT.md) for the full setup steps.
+For a Vercel frontend with a separately hosted Rust API, `web/vercel.json`
+proxies `/api/*` to `https://safeheap.onrender.com`. Change that destination if
+Render gives the API a different URL. This same-origin proxy means no browser
+CORS setting is needed. Keep the Atlas URI only on the API host. The app also
+supports direct API calls using `VITE_API_BASE_URL` plus an exact
+`SAFEHEAP_ALLOWED_ORIGINS` entry, if you choose not to use Vercel's rewrite.
+The root `Dockerfile` and `render.yaml` can also host the website and API
+together on Render. Follow [DEPLOYMENT.md](../DEPLOYMENT.md) for the setup steps.
+
+The website can also be hosted on Vercel while the Rust API stays on Render.
+Import the repository with **Root Directory** set to `web`; `web/vercel.json`
+runs `bun run build` and rewrites `/api/*` to the Render URL, so the browser
+still calls same-origin `/api` paths. Change the rewrite destination if the
+Render service has a different hostname. Atlas credentials belong only in
+Render's environment, never in this folder.
 
 ## Honest limits
 

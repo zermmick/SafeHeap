@@ -1,23 +1,33 @@
-import { batchSummary, thresholds, type BatchMeta, type Mode, type Point, type Status, type Zone } from "../data";
+import { thresholds, type BatchMeta, type Mode, type Point, type SphereNode, type Status, type Zone } from "../data";
 import DryingCurve from "./DryingCurve";
 
 interface Props {
   batch: BatchMeta;
   zones: Zone[];
+  nodes: SphereNode[];
   curve: Point[];
   mode: Mode;
   frame: number;
-  risk: number;
+  risk: number | null;
   onOpenCertificate: () => void;
 }
 
-const LABEL: Record<Status, string> = { GREEN: "Stable", WATCH: "Watch", RED: "Act now" };
+const LABEL: Record<Status, string> = { GREEN: "Within prototype band", WATCH: "Watch line", RED: "Critical line" };
 
-export default function ExporterView({ batch, zones, curve, mode, frame, risk, onOpenCertificate }: Props) {
-  const summary = batchSummary(zones);
+export default function ExporterView({ batch, zones, nodes, curve, mode, frame, risk, onOpenCertificate }: Props) {
   const current = curve[frame] ?? curve[curve.length - 1];
-  const red = zones.some((z) => z.status === "RED");
-  const sorted = [...zones].sort((a, b) => b.emc - a.emc).slice(0, 6);
+  const reporting = nodes.filter((node) => node.detected && node.telemetry);
+  const measured = reporting
+    .map((node) => ({ node, moisture: node.telemetry?.moistureWetBasisPct }))
+    .filter((item): item is { node: SphereNode; moisture: number } => item.moisture != null);
+  const wettest = measured.length ? Math.max(...measured.map((item) => item.moisture)) : null;
+  const meanMoisture = measured.length
+    ? measured.reduce((sum, item) => sum + item.moisture, 0) / measured.length
+    : null;
+  const red = measured.some(({ node }) => node.riskLevel === "CRITICAL");
+  const sorted = [...reporting].sort(
+    (a, b) => (b.telemetry?.moistureWetBasisPct ?? -Infinity) - (a.telemetry?.moistureWetBasisPct ?? -Infinity),
+  );
   const { targetLow, targetHigh } = thresholds(mode);
 
   return (
@@ -27,40 +37,39 @@ export default function ExporterView({ batch, zones, curve, mode, frame, risk, o
           <p className="eyebrow">Exporter portal · {batch.id}</p>
           <h1>Every batch leaves a record.</h1>
           <p className="lede">
-            The drying curve, the zone map and the device list travel with the lot — so a buyer can check the process,
-            not just the price.
+            View sensor reports as they arrive. The curve below is still an illustrative profile until the hub supplies history.
           </p>
         </div>
         <div className="head-actions">
           <button className="btn btn-ghost" onClick={onOpenCertificate}>
-            Preview certificate
+            Preview process record
           </button>
           <button className="btn btn-primary" onClick={onOpenCertificate}>
-            Download PDF
+            Print record
           </button>
         </div>
       </div>
 
       <div className="kpi-row">
         <article className="kpi">
-          <span>Current moisture</span>
-          <strong>{current.mc.toFixed(1)}<small>% wb</small></strong>
-          <em>Target {targetLow}–{targetHigh}%</em>
+          <span>Mean reported moisture</span>
+          <strong>{meanMoisture == null ? "—" : meanMoisture.toFixed(1)}<small>{meanMoisture == null ? "" : "% wb"}</small></strong>
+          <em>{measured.length} sensor readings · target {targetLow}–{targetHigh}%</em>
         </article>
         <article className="kpi">
-          <span>Wettest zone</span>
-          <strong>{summary.max.toFixed(1)}<small>%</small></strong>
-          <em>{red ? "Above the action line" : "Inside the safe band"}</em>
+          <span>Wettest reported sphere</span>
+          <strong>{wettest == null ? "—" : wettest.toFixed(1)}<small>{wettest == null ? "" : "% wb"}</small></strong>
+          <em>{wettest == null ? "Waiting for moisture packets" : red ? "Above the prototype action line" : "Prototype threshold only"}</em>
         </article>
         <article className="kpi">
-          <span>Batch weight</span>
+          <span>Configured batch</span>
           <strong>{batch.weightKg.toLocaleString("en-IN")}<small>kg</small></strong>
-          <em>{batch.nodes} spheres · 9 zones</em>
+          <em>{batch.nodes} configured positions · {reporting.length} reported</em>
         </article>
         <article className={`kpi ${red ? "alert" : ""}`}>
-          <span>Certificate</span>
-          <strong>{red ? "Draft" : "Ready"}</strong>
-          <em>{red ? "Resolve the red zone first" : "Hash chain verified"}</em>
+          <span>Process record</span>
+          <strong>Preview only</strong>
+          <em>{measured.length ? "Still unsigned" : "Waiting for sensor data"}</em>
         </article>
       </div>
 
@@ -68,8 +77,8 @@ export default function ExporterView({ batch, zones, curve, mode, frame, risk, o
         <section className="panel chart-panel">
           <div className="panel-head">
             <div>
-              <h2>Drying curve</h2>
-              <p>{mode === "copra" ? "Copra · food-safety profile" : "Coco peat · export QA profile"}</p>
+              <h2>Illustrative drying curve</h2>
+              <p>{mode === "copra" ? "Copra · sample profile" : "Coco peat · sample profile"}</p>
             </div>
             <div className="chart-legend">
               <span><i className="swatch clay" /> Moisture</span>
@@ -79,8 +88,8 @@ export default function ExporterView({ batch, zones, curve, mode, frame, risk, o
           </div>
           <DryingCurve points={curve} mode={mode} frame={frame} />
           <div className="chart-foot">
-            <span>96 snapshots · one every 15 minutes</span>
-            <span>Last reading {current.temp.toFixed(1)} °C</span>
+            <span>Illustrative curve · hub history is not connected</span>
+            <span>Sample temperature {current.temp.toFixed(1)} °C</span>
           </div>
         </section>
 
@@ -92,16 +101,15 @@ export default function ExporterView({ batch, zones, curve, mode, frame, risk, o
             <div><dt>Started</dt><dd>{batch.started}</dd></div>
             <div><dt>Crop mode</dt><dd>{mode === "copra" ? "MODE_COPRA" : "MODE_COCO_PEAT"}</dd></div>
             <div><dt>Calibration</dt><dd>{batch.calibration}</dd></div>
-            <div><dt>Risk index</dt><dd>{risk} / 100</dd></div>
+            <div><dt>Reported edge risk index</dt><dd>{risk == null ? "—" : `${risk} / 100`}</dd></div>
           </dl>
           <div className="hash-box">
-            <span>SHA-256 chain head</span>
+            <span>Prototype reference hash</span>
             <code>{batch.hash}</code>
-            <small><i className="status-dot GREEN" /> HMAC verified at gateway</small>
+            <small>No gateway signature or verification is implemented yet.</small>
           </div>
           <p className="fineprint">
-            This is a process record. It is tamper-evident, not a laboratory aflatoxin test. Sampling and lab
-            verification are still required at export.
+            This preview uses prototype data. It is not a signed process record or a laboratory aflatoxin test.
           </p>
         </aside>
       </div>
@@ -109,41 +117,38 @@ export default function ExporterView({ batch, zones, curve, mode, frame, risk, o
       <section className="panel table-panel">
         <div className="panel-head">
           <div>
-            <h2>Latest readings</h2>
-            <p>Highest moisture first · all 30 spheres reporting</p>
+            <h2>Latest hardware readings</h2>
+            <p>{reporting.length} positions have reported · latest sensor values only</p>
           </div>
-          <span className="muted">Updated 2 min ago</span>
+          <span className="muted">{reporting.length ? "Telemetry received" : "Awaiting telemetry"}</span>
         </div>
         <div className="table-wrap">
           <table>
             <thead>
-              <tr>
-                <th>Zone</th>
-                <th>Depth</th>
-                <th>Temp</th>
-                <th>RH</th>
-                <th>Moisture</th>
-                <th>Pads</th>
-                <th>Status</th>
-              </tr>
+              <tr><th>Sphere</th><th>Zone</th><th>Temperature</th><th>Air RH</th><th>Moisture</th><th>Battery</th><th>Status</th></tr>
             </thead>
             <tbody>
-              {sorted.map((z) => (
-                <tr key={z.id}>
-                  <td><b>{z.id}</b> <span className="muted">{z.name}</span></td>
-                  <td>{z.depth}</td>
-                  <td>{z.temp.toFixed(1)} °C</td>
-                  <td>{z.rh}%</td>
-                  <td><b>{z.emc.toFixed(1)}%</b></td>
-                  <td>{z.pads}/4</td>
-                  <td>
-                    <span className={`status-chip ${z.status}`}>
-                      <i className={`status-dot ${z.status}`} />
-                      {LABEL[z.status]}
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {sorted.map((node) => {
+                const zone = zones.find((item) => item.id === node.zone);
+                const telemetry = node.telemetry;
+                const hasMoisture = telemetry?.moistureWetBasisPct != null;
+                const status: Status = !hasMoisture ? "WATCH" : node.riskLevel === "CRITICAL" ? "RED" : node.riskLevel === "RISK" ? "WATCH" : "GREEN";
+                return (
+                  <tr key={node.id}>
+                    <td>
+                      <b>{node.id}</b>
+                      <small className="muted">{telemetry?.hardwareId ?? "ID not reported"}</small>
+                    </td>
+                    <td>{zone?.name ?? node.zone}</td>
+                    <td>{telemetry?.temperatureC == null ? "—" : `${telemetry.temperatureC.toFixed(1)} °C`}</td>
+                    <td>{telemetry?.humidityPct == null ? "—" : `${telemetry.humidityPct.toFixed(1)}%`}</td>
+                    <td><b>{telemetry?.moistureWetBasisPct == null ? "—" : `${telemetry.moistureWetBasisPct.toFixed(1)}%`}</b></td>
+                    <td>{telemetry?.batteryV == null ? "—" : `${telemetry.batteryV.toFixed(2)} V`}</td>
+                    <td><span className={`status-chip ${status}`}><i className={`status-dot ${status}`} />{hasMoisture ? LABEL[status] : "Awaiting moisture"}</span></td>
+                  </tr>
+                );
+              })}
+              {!sorted.length && <tr><td colSpan={7} className="muted">No hardware telemetry has reached the API yet.</td></tr>}
             </tbody>
           </table>
         </div>

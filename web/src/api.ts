@@ -2,6 +2,7 @@ import type {
   BatchMeta,
   CollectionSource,
   CollectionSummary,
+  MeshGeometry,
   Mode,
   Point,
   SphereNode,
@@ -17,8 +18,9 @@ export interface BatchResponse {
   nodes: SphereNode[];
   totem: TotemCommand;
   collection: CollectionSummary;
+  mesh: MeshGeometry;
   curve: Point[];
-  risk: number;
+  risk: number | null;
   mode: Mode;
 }
 
@@ -48,6 +50,12 @@ export interface CollectResult {
 
 export type DemoAction = "risk" | "critical" | "dry" | "auto" | "collect" | "reset-collection";
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path}`;
+}
+
 async function parse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let message = `API returned ${response.status}`;
@@ -64,12 +72,12 @@ async function parse<T>(response: Response): Promise<T> {
 
 export async function fetchBatch(mode: Mode, signal?: AbortSignal): Promise<BatchResponse> {
   const query = new URLSearchParams({ mode });
-  const response = await fetch(`/api/batches/${BATCH_ID}?${query}`, { signal });
+  const response = await fetch(apiUrl(`/api/batches/${BATCH_ID}?${query}`), { signal });
   return parse<BatchResponse>(response);
 }
 
 export async function rakeNode(id: string, mode: Mode): Promise<RakeResult> {
-  const response = await fetch(`/api/heap/nodes/${encodeURIComponent(id)}/rake?mode=${mode}`, {
+  const response = await fetch(apiUrl(`/api/heap/nodes/${encodeURIComponent(id)}/rake?mode=${mode}`), {
     method: "POST",
   });
   return parse<RakeResult>(response);
@@ -80,7 +88,7 @@ export async function collectNode(
   mode: Mode,
   source: CollectionSource = "QR",
 ): Promise<CollectResult> {
-  const response = await fetch(`/api/heap/nodes/${encodeURIComponent(id)}/collect?mode=${mode}`, {
+  const response = await fetch(apiUrl(`/api/heap/nodes/${encodeURIComponent(id)}/collect?mode=${mode}`), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ source }),
@@ -89,12 +97,12 @@ export async function collectNode(
 }
 
 export async function pingNode(id: string): Promise<PingResult> {
-  const response = await fetch(`/api/heap/nodes/${encodeURIComponent(id)}/ping`, { method: "POST" });
+  const response = await fetch(apiUrl(`/api/heap/nodes/${encodeURIComponent(id)}/ping`), { method: "POST" });
   return parse<PingResult>(response);
 }
 
 export async function runDemo(action: DemoAction, mode: Mode): Promise<{ autoRealert: boolean }> {
-  const response = await fetch(`/api/heap/demo/${action}?mode=${mode}`, { method: "POST" });
+  const response = await fetch(apiUrl(`/api/heap/demo/${action}?mode=${mode}`), { method: "POST" });
   return parse<{ autoRealert: boolean }>(response);
 }
 
@@ -102,7 +110,7 @@ export async function ingest(
   batchId: string,
   snapshots: Array<{ nodeId: string; seq: number }>,
 ): Promise<IngestResult> {
-  const response = await fetch("/api/ingest", {
+  const response = await fetch(apiUrl("/api/ingest"), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ schemaVersion: 1, batchId, snapshots }),
@@ -113,6 +121,6 @@ export async function ingest(
 export async function health(
   signal?: AbortSignal,
 ): Promise<{ status: string; service: string; version: string; storage: "mongodb" | "local-json" }> {
-  const response = await fetch("/api/health", { signal });
+  const response = await fetch(apiUrl("/api/health"), { signal });
   return parse(response);
 }
