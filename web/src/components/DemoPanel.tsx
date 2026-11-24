@@ -1,8 +1,8 @@
 import type { DemoAction } from "../api";
 
 const ACTIONS: Array<{ action: DemoAction; label: string; hint: string }> = [
-  { action: "risk", label: "Trigger Orange Risk", hint: "One pocket starts pulsing orange" },
-  { action: "critical", label: "Trigger Red Critical", hint: "Halo + siren, highest priority" },
+  { action: "risk", label: "Preview Orange Watch", hint: "Dashboard-only moisture simulation" },
+  { action: "critical", label: "Preview Red Alert", hint: "Dashboard-only alert simulation" },
   { action: "dry", label: "Simulate Pocket Drying (Step Down)", hint: "Step the pocket one band closer to green" },
 ];
 

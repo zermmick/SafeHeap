@@ -1,0 +1,49 @@
+name: Keep SafeHeap API awake
+
+# Render's free web service sleeps after 15 idle minutes. A request every
+# 10 minutes keeps it running during a demo day without a paid plan.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: safeheap-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Ping /api/health
+        env:
+          # Repository variable: Settings -> Secrets and variables -> Actions
+          # -> Variables -> SAFEHEAP_API_URL (e.g. https://safeheap.onrender.com).
+          API_URL: ${{ vars.SAFEHEAP_API_URL }}
+        run: |
+          set -u
+          if [ -z "${API_URL}" ]; then
+            echo "::error::Set the repository variable SAFEHEAP_API_URL to the Render service origin, for example https://safeheap.onrender.com"
+            exit 1
+          fi
+
+          url="${API_URL%/}/api/health"
+          echo "Pinging $url"
+
+          # A sleeping free instance takes about a minute to answer, and GitHub
+          # can delay scheduled runs, so wait out one wake rather than failing.
+          for attempt in $(seq 1 15); do
+            code=$(curl -sS -m 25 -o /tmp/health.json -w '%{http_code}' "$url" || echo 000)
+            if [ "$code" = "200" ]; then
+              echo "Awake after ${attempt} attempt(s): $(cat /tmp/health.json)"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: HTTP $code, retrying in 10s"
+            sleep 10
+          done
+
+          echo "::warning::The API did not return 200 from $url within about 3 minutes"
+          exit 1

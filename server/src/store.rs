@@ -109,7 +109,8 @@ mod tests {
     use super::*;
     use crate::data::Mode;
     use crate::heap::{
-        CollectionEvent, CollectionSource, build_nodes, collection_summary, collect, record_reading,
+        CollectionEvent, CollectionSource, SensorTelemetry, build_nodes, collect,
+        collection_summary, record_reading,
     };
 
     fn temp_path(name: &str) -> PathBuf {
@@ -125,7 +126,16 @@ mod tests {
     fn snapshot_round_trips_readings_and_collected() {
         let path = temp_path("round-trip");
         let mut runtime = HeapRuntime::default();
-        assert!(record_reading(&mut runtime, "C2-1", 7, Some(13.6), Some(35.4)));
+        assert!(record_reading(
+            &mut runtime,
+            "C2-1",
+            7,
+            SensorTelemetry {
+                moisture_wet_basis_pct: Some(13.6),
+                temperature_c: Some(35.4),
+                ..SensorTelemetry::default()
+            }
+        ));
         collect(
             &mut runtime,
             Mode::Copra,
@@ -134,9 +144,13 @@ mod tests {
             CollectionSource::Nfc,
         )
         .expect("known sphere");
-        runtime
-            .raked
-            .insert("C2-1".into(), crate::heap::RakeInfo { at_ms: 5, moisture: 13.6 });
+        runtime.raked.insert(
+            "C2-1".into(),
+            crate::heap::RakeInfo {
+                at_ms: 5,
+                moisture: 13.6,
+            },
+        );
 
         assert!(save(&path, &runtime));
 

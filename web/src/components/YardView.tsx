@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   thresholds,
   type BatchMeta,
   type CollectionSource,
   type CollectionSummary,
+  type MeshGeometry,
   type Mode,
   type SphereNode,
   type TotemCommand,
@@ -20,9 +21,11 @@ interface Props {
   nodes: SphereNode[];
   totem: TotemCommand;
   collection: CollectionSummary;
+  mesh: MeshGeometry;
+  updatedAt: number | null;
   mode: Mode;
   frame: number;
-  risk: number;
+  risk: number | null;
   selected: string;
   onSelect: (id: string) => void;
   onFrame: (n: number) => void;
@@ -43,13 +46,15 @@ const LAYERS: Array<{ id: Layer; label: string; hint: string }> = [
 ];
 
 const LEGEND: Array<{ state: NodeState; label: string; color: string }> = [
-  { state: "stable", label: "Stable", color: "#22C55E" },
-  { state: "risk", label: "Needs raking", color: "#F97316" },
-  { state: "critical", label: "Critical", color: "#EF4444" },
+  { state: "unknown", label: "Awaiting data", color: "#98A2A0" },
+  { state: "stable", label: "Within prototype band", color: "#22C55E" },
+  { state: "risk", label: "Prototype watch", color: "#F97316" },
+  { state: "critical", label: "Prototype critical", color: "#EF4444" },
   { state: "drying", label: "Raked · drying", color: "#EAB308" },
 ];
 
 const STATE_TONE: Record<NodeState, string> = {
+  unknown: "unknown",
   stable: "green",
   risk: "amber",
   critical: "red",
@@ -58,23 +63,25 @@ const STATE_TONE: Record<NodeState, string> = {
 
 function nodeAction(node: SphereNode, mode: Mode): string {
   const state = nodeState(node);
-  if (state === "stable") return "Inside the safe band. No action needed; the gateway checks again in 15 minutes.";
+  if (node.simulated) return "Demo-only moisture value. This is not a sensor reading and does not represent the physical heap.";
+  if (state === "unknown") return "No calibrated moisture reading has reached the API for this position yet.";
+  if (state === "stable") return "The latest reported moisture is inside the prototype target band. The next report depends on hub firmware.";
   if (state === "drying") {
-    return "Raked. The alert is paused and the totem is clear; this sphere turns green once it dries into the safe band.";
+    return "A rake action was recorded in the dashboard. Check the physical heap and later readings; the alert hardware is not connected.";
   }
   if (state === "critical") {
     return mode === "copra"
-      ? "Rake this pocket now. It is past the 12% action line and the totem is red."
-      : "Rake this pocket now. It is past the 18% export line and the totem is red.";
+      ? "The reported value crosses the prototype 12% line. Verify with a calibrated reference and follow your field procedure."
+      : "The reported value crosses the prototype 18% line. Verify with a calibrated reference and follow your field procedure.";
   }
-  return "Turn this heap to break the pocket. If it is not raked, the totem stays orange.";
+  return "The reported value crosses the prototype watch line. Verify the reading and follow your field procedure.";
 }
 
-function RiskGauge({ value }: { value: number }) {
+function RiskGauge({ value }: { value: number | null }) {
   const r = 54;
   const c = 2 * Math.PI * r;
-  const offset = c - (value / 100) * c;
-  const tone = value >= 65 ? "red" : value >= 35 ? "amber" : "green";
+  const offset = c - ((value ?? 0) / 100) * c;
+  const tone = value == null ? "unknown" : value >= 65 ? "red" : value >= 35 ? "amber" : "green";
   return (
     <div className={`gauge ${tone}`}>
       <svg viewBox="0 0 140 140" aria-hidden="true">
@@ -82,11 +89,20 @@ function RiskGauge({ value }: { value: number }) {
         <circle cx="70" cy="70" r={r} className="gauge-fill" strokeDasharray={c} strokeDashoffset={offset} />
       </svg>
       <div className="gauge-text">
-        <strong>{value}</strong>
-        <span>/ 100</span>
+        <strong>{value ?? "—"}</strong>
+        <span>{value == null ? "not reported" : "/ 100"}</span>
       </div>
     </div>
   );
+}
+
+function timeSince(ms: number | null): string {
+  if (!ms) return "No sensor packets yet";
+  const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  return `${Math.floor(minutes / 60)}h ago`;
 }
 
 export default function YardView({
@@ -95,6 +111,8 @@ export default function YardView({
   nodes,
   totem,
   collection,
+  mesh,
+  updatedAt,
   mode,
   frame,
   risk,
@@ -110,44 +128,71 @@ export default function YardView({
   onResetCollection,
 }: Props) {
   const [layer, setLayer] = useState<Layer>("all");
-  const critical = nodes.filter((n) => n.riskLevel === "CRITICAL" && !n.raked);
-  const risky = nodes.filter((n) => n.riskLevel === "RISK" && !n.raked);
+  const reported = nodes.filter((n) => n.detected).length;
+  const moistureReported = nodes.filter((n) => n.detected && n.telemetry?.moistureWetBasisPct != null).length;
+  const simulatedCount = nodes.filter((n) => n.simulated).length;
+  const waitingForHardware = reported === 0 && simulatedCount === 0;
+  const waitingForMoisture = moistureReported === 0 && simulatedCount === 0;
+  const critical = nodes.filter((n) => (n.detected || n.simulated) && n.riskLevel === "CRITICAL" && !n.raked);
+  const risky = nodes.filter((n) => (n.detected || n.simulated) && n.riskLevel === "RISK" && !n.raked);
   const drying = nodes.filter((n) => n.raked);
   const alertZones = [...new Set([...critical, ...risky].map((n) => n.zone))];
-  const tone = totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "watch" : "ok";
+  const tone = waitingForMoisture ? "watch" : totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "watch" : "ok";
 
-  const activeNode = nodes.find((n) => n.id === selected) ?? nodes[0];
-  const activeZone = zones.find((z) => z.id === activeNode.zone) ?? zones[0];
-  const activeState = nodeState(activeNode);
+  const activeNode = selected ? nodes.find((n) => n.id === selected) ?? null : null;
+  const activeZone = (activeNode ? zones.find((z) => z.id === activeNode.zone) : null) ?? zones[0];
+  const telemetry = activeNode?.telemetry ?? null;
+  const activeState = activeNode ? nodeState(activeNode) : "unknown";
   const { targetLow, targetHigh } = thresholds(mode);
 
   const visible = layer === "all" ? nodes : nodes.filter((n) => nodeLayer(n) === layer);
   const visibleZones = new Set(visible.map((n) => n.zone)).size;
 
+  // Escape always returns to the full yard, whatever is inspected.
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onSelect("");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected, onSelect]);
+
   function changeLayer(next: Layer) {
     setLayer(next);
     const stillVisible = nodes.some((n) => n.id === selected && (next === "all" || nodeLayer(n) === next));
-    if (!stillVisible) {
-      const first = next === "all" ? nodes[0] : nodes.find((n) => nodeLayer(n) === next);
-      if (first) onSelect(first.id);
-    }
+    // Never swap the inspected sphere for a different one behind the user's
+    // back; if it leaves the chosen layer, go back to the full-yard view.
+    if (selected && !stillVisible) onSelect("");
   }
 
-  const bannerTitle = critical.length
-    ? `Critical pocket in ${alertZones.join(", ")} — rake now`
-    : risky.length
-      ? `${risky.length} spheres in ${alertZones.join(", ")} need raking`
-      : drying.length
-        ? `${drying.length} spheres raked and drying — alerts paused`
-        : "Heap drying on curve — all 30 spheres stable";
+  const bannerTitle = waitingForHardware
+    ? "Waiting for the first hardware reading"
+    : waitingForMoisture
+      ? `${reported} device${reported === 1 ? "" : "s"} heard · waiting for moisture values`
+    : critical.length
+      ? `Prototype critical reading in ${alertZones.join(", ")}`
+      : risky.length
+        ? `${risky.length} readings in ${alertZones.join(", ")} cross the prototype watch line`
+        : drying.length
+          ? `${drying.length} spheres raked and drying — alerts paused`
+          : `${reported} positions have reported · no reading crosses the prototype moisture lines`;
 
-  const bannerBody = critical.length
-    ? `${critical[0].moisture.toFixed(1)}% wb in ${critical[0].zone}. The yard totem is red and the siren is on.`
-    : risky.length
-      ? `The yard totem is orange. Each unraked pocket pulses; raked spheres turn yellow while they dry.`
-      : drying.length
-        ? "Raked pockets stay yellow — or solid red at critical — until moisture falls back into the safe band."
-        : `All nine zones are inside the safe band. The totem is green and the gateway checks again in 15 minutes.`;
+  const bannerBody = waitingForHardware
+    ? "Atlas is connected, but the API has received no sphere telemetry. Environmental values shown in this prototype are sample data."
+    : waitingForMoisture
+      ? "Packets have reached the API, but no moisture values are available. No moisture status can be calculated yet."
+    : critical.length
+      ? critical[0].simulated
+        ? `Demo-only moisture value in ${critical[0].zone}. The physical totem and siren are not connected.`
+        : `${critical[0].moisture?.toFixed(1) ?? "A reading"}% wb reported in ${critical[0].zone}. This is a dashboard alert; the physical totem and siren are not connected.`
+      : risky.length
+        ? risky[0].simulated
+          ? "Demo-only moisture simulation. No sensor value or physical yard alert is present."
+          : "A reported reading crosses the prototype watch line. Physical yard alerts are not connected; verify the reading locally."
+        : drying.length
+          ? "Rake actions are recorded in the dashboard. Verify heap turning and follow-up readings in the field."
+          : `${reported} sensor positions have sent data. Review readings and calibration before acting on the prototype indicators.`;
 
   return (
     <div className="view">
@@ -156,15 +201,15 @@ export default function YardView({
           <p className="eyebrow">
             {batch.yard} · {mode === "copra" ? "Copra mode" : "Coco peat mode"}
           </p>
-          <h1>Thirty spheres in one crystal lattice.</h1>
+          <h1>Thirty configured positions in one crystal lattice.</h1>
           <p className="lede">
-            Orbit the heap, tap a sphere, and read its depth. Bonds brighten around a pocket that needs raking, and the
-            yard totem mirrors the same alert in the yard.
+            Orbit the planned heap and inspect each configured slot. The 3D preview highlights reported readings that
+            cross prototype thresholds; physical yard alerts are not connected.
           </p>
         </div>
         <div className="head-meta">
           <span className="batch-chip">{batch.id}</span>
-          <span className="muted">Batch day 3 · 72 of 96 snapshots</span>
+          <span className="muted">{collection.detected} reported · {collection.collected} collected · {collection.left} uncollected</span>
         </div>
       </div>
 
@@ -192,7 +237,10 @@ export default function YardView({
           <div className="panel-head">
             <div>
               <h2>Crystal lattice</h2>
-              <p>5 × 2 × 3 grid · three depth layers · drag to orbit · tap to inspect</p>
+              <p>
+                Planned host {mesh.hostId} · {(mesh.pitchM * 100).toFixed(0)} cm pitch · 5 × 2 × 3 grid · tap a sphere
+                to inspect
+              </p>
             </div>
             <div className="legend">
               {LEGEND.map((item) => (
@@ -231,11 +279,49 @@ export default function YardView({
               pingedId={null}
               pingAt={null}
             />
-            <span className="canvas-hint">Drag to orbit · tap a sphere to inspect</span>
+            <span className="canvas-hint">
+              {activeNode ? "Drag to look around · tap this sphere again, ✕ or Esc to go back" : "Drag to orbit · tap a sphere to zoom in"}
+            </span>
             <span className={`canvas-alert totem ${totem.color.toLowerCase()}`}>
-              <i className="status-dot" style={{ background: totem.color }} /> Totem {totem.color.toLowerCase()}
+              <i className="status-dot" style={{ background: totem.color }} />
+              {`Totem preview · ${totem.color.toLowerCase()}`}
               {totem.alertActive ? ` · ${totem.activeAlertNodes.length} alerting` : " · clear"}
             </span>
+
+            {activeNode && (
+              <div className={`inspect-hud ${STATE_TONE[activeState]}`} role="dialog" aria-label={`Inspecting sphere ${activeNode.id}`}>
+                <div className="inspect-head">
+                  <span className="inspect-id">{activeNode.id}</span>
+                  <button className="inspect-close" onClick={() => onSelect("")} aria-label="Back to full yard">
+                    ✕
+                  </button>
+                </div>
+                <span className={`node-state-chip ${activeState}`}>{nodeWord(activeNode)}</span>
+                <dl>
+                  <div>
+                    <dt>Moisture</dt>
+                    <dd>{telemetry?.moistureWetBasisPct != null ? `${telemetry.moistureWetBasisPct.toFixed(1)}% wb` : "Not reported"}</dd>
+                  </div>
+                  <div>
+                    <dt>From host</dt>
+                    <dd>
+                      {activeNode.distanceM === 0 ? "origin" : `${(activeNode.distanceM * 100).toFixed(0)} cm`}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Layer</dt>
+                    <dd>{activeNode.layer === "MID" ? "Mid-core" : activeNode.layer === "SURFACE" ? "Surface" : "Bottom"}</dd>
+                  </div>
+                  <div>
+                    <dt>Zone</dt>
+                    <dd>{activeZone.id} · {activeZone.name}</dd>
+                  </div>
+                </dl>
+                <button className="inspect-back" onClick={() => onSelect("")}>
+                  ← Back to yard
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="scene-caption">
@@ -244,14 +330,22 @@ export default function YardView({
             </span>
             <span>
               {mode === "copra"
-                ? "Green stable · orange unraked risk · yellow raked · red critical"
-                : "Green stable · orange unraked risk · yellow raked · red export critical"}
+                ? "Green within prototype band · orange watch · yellow rake recorded · red prototype critical"
+                : "Green within prototype band · orange watch · yellow rake recorded · red prototype critical"}
+            </span>
+            <span className="live-note">
+              <i className={`status-dot ${waitingForMoisture ? "WATCH" : "GREEN"}`} />
+              {waitingForHardware ? "No sensor packets" : `${moistureReported}/${collection.expected} moisture readings`}
+              {updatedAt ? ` · API synced ${Math.max(0, Math.round((Date.now() - updatedAt) / 1000))}s ago` : ""}
             </span>
           </div>
 
+          {activeNode && (
           <div className={`zone-detail ${STATE_TONE[activeState]}`}>
             <div>
-              <p className="eyebrow">Selected sphere</p>
+              <p className="eyebrow">
+                Selected sphere{activeNode.host ? " · planned host anchor" : ""} · {activeNode.distanceM === 0 ? "origin" : `planned ${(activeNode.distanceM * 100).toFixed(0)} cm from host`}
+              </p>
               <h3>
                 {activeNode.id} · {activeZone.name}
               </h3>
@@ -264,48 +358,109 @@ export default function YardView({
                 <dd>{activeNode.layer === "MID" ? "Mid-core" : activeNode.layer === "SURFACE" ? "Surface" : "Bottom"}</dd>
               </div>
               <div>
+                <dt>Hardware ID</dt>
+                <dd>{telemetry?.hardwareId ?? "Not reported"}</dd>
+              </div>
+              <div>
                 <dt>Moisture</dt>
-                <dd>{activeNode.moisture.toFixed(1)}% wb</dd>
+                <dd>{telemetry?.moistureWetBasisPct != null ? `${telemetry.moistureWetBasisPct.toFixed(1)}% wb` : "Awaiting telemetry"}</dd>
+              </div>
+              <div>
+                <dt>Temperature</dt>
+                <dd>{telemetry?.temperatureC != null ? `${telemetry.temperatureC.toFixed(1)} °C` : "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Air RH</dt>
+                <dd>{telemetry?.humidityPct != null ? `${telemetry.humidityPct.toFixed(1)}%` : "Not reported"}</dd>
               </div>
               <div>
                 <dt>Battery</dt>
-                <dd>{activeZone.battery.toFixed(2)} V</dd>
+                <dd>{telemetry?.batteryV != null ? `${telemetry.batteryV.toFixed(2)} V` : "Not reported"}</dd>
               </div>
               <div>
                 <dt>Signal</dt>
-                <dd>{activeZone.rssi} dBm</dd>
+                <dd>{telemetry?.rssiDbm != null ? `${telemetry.rssiDbm} dBm` : "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Pad contact</dt>
+                <dd>{telemetry?.padsContact ? `${telemetry.padsContact.filter(Boolean).length} / 4 faces` : "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Calibration</dt>
+                <dd>{telemetry?.calibrationId ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Firmware</dt>
+                <dd>{telemetry?.firmwareVersion ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Offset x · y · z</dt>
+                <dd>
+                  {activeNode.offsetM
+                    .map((axis) => `${axis >= 0 ? "+" : "−"}${Math.abs(Math.round(axis * 100))}`)
+                    .join(" · ")}{" "}
+                  cm
+                </dd>
+              </div>
+              <div>
+                <dt>Planned from host</dt>
+                <dd>{(activeNode.distanceM * 100).toFixed(0)} cm</dd>
+              </div>
+              <div>
+                <dt>Mesh pitch</dt>
+                <dd>
+                  {(mesh.pitchM * 100).toFixed(0)} cm · max {(mesh.maxPairM * 100).toFixed(0)} cm
+                </dd>
+              </div>
+              <div>
+                <dt>Planned spacing target</dt>
+                <dd>
+                  {mesh.withinBudget ? `Within ${mesh.rangeM.toFixed(1)} m design target` : "Outside design target"}
+                </dd>
               </div>
             </dl>
           </div>
+          )}
+
+          {!activeNode && (
+            <div className="zone-detail empty">
+              <div>
+                <p className="eyebrow">Nothing selected</p>
+                <h3>Tap a sphere to zoom in on it</h3>
+                <p>
+                  The camera flies to the sphere you tap and its reported values open beside it. Tap the same sphere
+                  again, press Esc, or use “Back to yard” to pull out — nothing else clears the selection.
+                </p>
+              </div>
+            </div>
+          )}
         </section>
 
         <aside className="side">
           <section className="panel risk-panel" aria-label="Batch risk">
             <div className="panel-head compact">
               <div>
-                <h2>Batch risk</h2>
-                <p>Moisture × temperature × contact</p>
+                <h2>Reported edge risk index</h2>
+                <p>From sphere telemetry · not validated</p>
               </div>
-              <span className={`pill ${risk >= 65 ? "red" : risk >= 35 ? "amber" : "green"}`}>
-                {risk >= 65 ? "High" : risk >= 35 ? "Elevated" : "Low"}
+              <span className={`pill ${risk == null ? "unknown" : risk >= 65 ? "red" : risk >= 35 ? "amber" : "green"}`}>
+                {risk == null ? "No data" : risk >= 65 ? "High" : risk >= 35 ? "Elevated" : "Low"}
               </span>
             </div>
             <RiskGauge value={risk} />
             <p className="risk-copy">
-              {risk >= 65
-                ? "Act today. A wet pocket is in contact with the heap and the risk is climbing."
-                : risk >= 35
-                  ? "Plan a turn. One zone is approaching the action line."
-                  : "No action. Keep the current drying schedule."}
+              {risk == null
+                ? "No sphere has reported an edge risk index yet."
+                : `The connected spheres report a mean edge risk index of ${risk}. Review the underlying readings and calibration before acting.`}
             </p>
             <div className="risk-scale">
               <span>0</span>
               <div>
-                <i style={{ width: `${risk}%` }} />
+                <i style={{ width: `${risk ?? 0}%` }} />
               </div>
               <span>100</span>
             </div>
-            <p className="fineprint">Risk index, not a countdown. Calibrate against oven-dry samples before field use.</p>
+            <p className="fineprint">Prototype indicator only. It is not a validated prediction of microbial growth or time to danger.</p>
           </section>
 
           <RecoveryPanel
@@ -320,7 +475,7 @@ export default function YardView({
           <section className="panel controls" aria-label="Demo controls">
             <h2>Demo controls</h2>
             <p className="fineprint">
-              Totem now: <b>{totem.color}</b> · re-alert window {totem.realertSecs}s
+              Dashboard totem preview: <b>{totem.color}</b> · re-alert setting {totem.realertSecs}s
             </p>
             <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
 
@@ -345,26 +500,26 @@ export default function YardView({
           <section className="panel gateway" aria-label="Gateway status">
             <div className="panel-head compact">
               <h2>Edge gateway</h2>
-              <span className="online">
-                <i className="status-dot GREEN" /> Online
+              <span className={reported ? "online" : "muted"}>
+                <i className={`status-dot ${reported ? "GREEN" : "WATCH"}`} /> {reported ? "Data received" : "Awaiting hub"}
               </span>
             </div>
             <dl className="gateway-grid">
               <div>
                 <dt>Spheres</dt>
-                <dd>30 / 30</dd>
+                <dd>{collection.detected} / {collection.expected}</dd>
               </div>
               <div>
-                <dt>Sync</dt>
-                <dd>2 min ago</dd>
+                <dt>Last packet</dt>
+                <dd>{timeSince(nodes.reduce<number | null>((latest, node) => node.lastSeenMs === null ? latest : Math.max(latest ?? 0, node.lastSeenMs), null))}</dd>
               </div>
               <div>
-                <dt>Mesh</dt>
-                <dd>ESP-NOW LR</dd>
+                <dt>Radio</dt>
+                <dd>ESP-NOW · planned</dd>
               </div>
               <div>
                 <dt>Log</dt>
-                <dd>microSD · 1.8 MB</dd>
+                <dd>Hub log not connected</dd>
               </div>
             </dl>
             <button className="btn btn-ghost full" onClick={onOpenExporter}>
