@@ -1,0 +1,139 @@
+PROJECT MASTER BLUEPRINT  •  TEAMMATE ONBOARDING  •  HACKATHON PITCH GUIDE
+SAFEHEAP (v2.1 Architecture)
+Distributed, Tossable IoT Sensor Mesh to Eliminate Post-Harvest Rot & Carcinogenic Aflatoxin Contamination in Bulk Copra Drying Yards
+Target Economic Impact: 15%–20% Reduction in Post-Harvest Losses  |  Core Tech: Dual-Mode Dielectric + Air Sensing, Modified Henderson Aflatoxin Clock, Oleophobic ePTFE Armor & Zero-Literacy Vernacular Alerts
+01  |  EXECUTIVE SUMMARY & PROJECT VISION
+SafeHeap is a ruggedized hardware-software IoT system engineered specifically to solve moisture imbalance, fungal spoilage, and carcinogenic Aflatoxin B1 contamination in open-air and kiln-based copra (dried coconut kernel) drying yards. Designed for coconut farmers, rural cooperatives, and export milling processors, SafeHeap replaces surface-level guesswork with real-time, 3D volumetric pile monitoring.
+THE ELEVATOR PITCH (30-SECOND SUMMARY FOR TEAMMATES & JUDGES)
+The Problem: Fresh coconut meat starts at ~50% moisture and must be dried to 6%–7% wet basis to make commercial copra. When piled into deep heaps, hidden wet pockets (>12% wet-basis moisture at 28°C–35°C) breed Aspergillus flavus mold within hours, secreting carcinogenic Aflatoxin B1 and destroying 15% to 20% of the harvest's value.
+Why Existing Tech Fails: Western grain sensor balls (built for wheat or corn in metal silos) fail completely in copra heaps because half-cup coconut shells create huge air gaps that trick air sensors, sticky coconut oil clogs vents, and sulphur fumigation corrodes circuits.
+The SafeHeap Solution: Farmers toss ruggedized, 3D-printed SafeHeap spheres directly into the copra pile. Each ball pairs an internal air sensor with copper-foil capacitive pads on its inner shell to sense wet coconut meat right through the plastic wall. It runs a live 'Aflatoxin Clock' countdown and alerts illiterate or semi-literate yard workers via a 3-color yard traffic light, a buried 95dB buzzer/strobe inside the pile, and automated Tamil/Malayalam voice calls.
+Figure 1: SafeHeap v2.1 End-to-End Field Architecture — From Sub-Surface Dual-Mode Sensing to Zero-Literacy Worker Alerts & Exporter Certification.
+Key Pillars of the SafeHeap System
+Economic & Agricultural Impact: Cuts post-harvest moisture and rot losses by 15% to 20%, returning crores of rupees in profit directly to coconut farmers and unlocking premium export grading via tamper-proof digital drying certificates.
+Tossable Volumetric Sensor Spheres: Spherical nodes are scattered throughout the depth and breadth of a drying copra heap, capturing collective spatial data to pinpoint uneven drying and localized rot pockets long before visible mold appears.
+Self-Healing Wireless Mesh Backbone: Buried balls interlink wirelessly over short hops to bounce data packets across dense wet biomass to a central perimeter gateway equipped with 4G LTE cellular backhaul.
+Inclusive 'Zero-Literacy' Worker Accessibility: Built for rural daily-wage workers rather than software engineers. Actionable instructions are delivered via a pole-mounted Green/Yellow/Red yard totem, acoustic/optical beacons inside the heap, and native-language IVR voice calls on basic feature phones.
+02  |  THE SPOILAGE THREAT & WHY EXISTING SOLUTIONS FAIL
+Target Crop Mechanics & The Aflatoxin Danger Window
+When coconuts are harvested and split for copra production, the raw white kernel contains roughly 50% moisture content (wet basis). To safely store copra or press it for high-grade coconut oil, farmers must dry the kernel down to a safe storage threshold of 6% to 7% wet basis. However, drying across 5-ton open heaps or traditional kilns is highly uneven. When localized pockets inside a deep heap remain above 12% wet-basis moisture (equivalent to 13.64% dry-basis moisture) at tropical ambient temperatures of 28°C to 35°C, Aspergillus flavus spores rapidly germinate and secrete Aflatoxin B1—a potent liver carcinogen that causes immediate export rejection and severe price penalties.
+Figure 2: (Left) Copra Drying Trajectory & Aflatoxin B1 Germination Window (>12% wb / >13.64% db); (Right) Multi-Channel Dielectric Permittivity Contrast (εr) Across Air Gaps, Dry Copra, and Wet Copra.
+Prior Art Review & Patent Landscape
+A rigorous audit of commercial patents and academic literature reveals a critical unexploited gap: while wireless spherical sensors exist for enclosed Western grain silos, copra drying research relies almost entirely on fixed wall sensors that leave the deep interior of heaped copra completely unmonitored.
+Prior Art / System Category
+Representative Patents / Literature
+Why It Fails in Bulk Copra Drying Yards
+Commercial Grain Sensor Spheres
+TeleSense 'Sensor Ball' (US10690644B2)Centaur Analytics (US10371682B2)
+Engineered for uniform, small-grain commodities (wheat, corn, soy) inside enclosed metal silos. Fails in copra due to cavernous air gaps between half-cup shells, sticky coconut oil fouling, and corrosive sulphur fumes.
+Academic 'Smart Pebbles'
+Computers and Electronics in Agriculture (Elsevier) — Zigbee / ESP8266 spheres
+Designed to map thermal gradients inside tightly packed paddy and wheat sacks. Lacks contact dielectric sensing, oleophobic membrane protection, and acoustic/visual localization in open yards.
+Fixed-Sensor Copra Kilns
+IEEE Xplore / CPCRI Kasaragod / TNAU / NIT studies (DHT22 or SHT3x on walls)
+Sensors are bolted to the walls of enclosed drying chambers. They measure chamber exhaust air but are completely blind to wet, rotting pockets buried deep inside a 5-ton copra heap.
+Computer Vision Mold Grading
+CNN & camera-rig inspection studies on dried copra kernels
+Purely reactive rather than preventative. Cameras only detect Aspergillus mold after visible fungal colonization and Aflatoxin B1 contamination have already ruined the batch.
+Three Physical Failure Modes of Standard Sensor Balls in Copra
+Failure Mode 1 — Cavernous Interstitial Air Gaps: Unlike small wheat grains that pack tightly around a sensor, half-cup copra shells stack irregularly and create large air pockets. A standard air-only humidity sensor sitting in a pocket can read a safe 65% relative humidity while an adjacent copra cup pressing next to it is actively sweating at 18% moisture.
+Failure Mode 2 — Lipid & Coconut Oil Fouling: Warm, drying coconut kernel exudes liquid coconut oil and sticky organic dust. Exposed polymer humidity sensors rapidly become coated in lipid residue, blinding the sensor within days.
+Failure Mode 3 — Sulphur (SO2) Fumigation Corrosion: Many traditional copra yards burn sulphur to prevent kernel discoloration. When sulphur dioxide (SO2) gas mixes with humid tropical air, it forms sulfurous acid that corrodes standard copper PCB traces within weeks.
+03  |  HOW THE SAFEHEAP BALL WORKS (TEAMMATE DEEP-DIVE)
+A common question from teammates and judges is: 'How does a plastic ball buried in a coconut pile actually know the temperature, the air humidity, and how wet the solid coconut meat is—especially without expensive industrial probes?' Below is the exact physical and mathematical mechanism.
+1. Measuring Interstitial Air Temperature & Humidity
+At the center of the 3D-printed sphere sits a digital Sensirion SHT4x (SHT40 or SHT45) sensor. The outer geodesic shell (printed in crush-resistant ASA or ABS plastic) features recessed air channels that allow air trapped between the coconut shells to flow into the core while supporting the crushing weight of a 5-ton pile. To protect this sensor from sticky coconut oil and dust, the inner chamber is wrapped in a breathable expanded PTFE (Teflon) membrane—which lets microscopic water vapor molecules pass through to the sensor while blocking liquid oil droplets and dust.
+2. Measuring Solid Copra Wetness Through the Plastic Shell (The Smartphone Analogy)
+Because air gaps between coconut cups can trick an air sensor, SafeHeap measures the wetness of the solid copra pressing against the outside of the ball using Direct Contact Dielectric Sensing. Best of all, this does not require expensive industrial probes—it uses standard, low-cost copper foil tape stuck to the inside wall of the 3D-printed plastic shell.
+HOW COPPER FOIL INSIDE THE SHELL SENSES WET COPRA ON THE OUTSIDE
+The Smartphone Screen Analogy: When you tap your smartphone, your finger never touches the metal sensor grid inside the phone—you touch the solid glass screen. The phone detects the water inside your finger right through the glass using an electric field (capacitance).
+How SafeHeap Applies This: The copper foil never physically touches the copra. Instead:  • The 'Glass' (The Shell): The non-conductive 1.5mm 3D-printed ASA/ABS plastic wall of the sphere.  • The 'Sensor': 3 to 4 independent copper-foil pads stuck flat against the INSIDE of that plastic wall, wired directly to the built-in capacitive touch pins of the ESP32 microcontroller.  • The 'Finger': The wet copra cup pressing against the OUTSIDE of the plastic shell.
+Dielectric Permittivity Contrast: Water has a very high dielectric constant compared to air or dry coconut meat. Through the 1.5mm plastic wall, the ESP32 measures the relative dielectric constant (εr) of whatever is touching each face of the ball:  • Empty Air Gap: εr ≈ 1.0  • Dry Copra (~7% moisture): εr ≈ 2.3  • Wet Copra (>14% moisture): εr spikes up to 7.43
+Multi-Channel Air-Gap Rejection: By placing 3 to 4 separate copper-foil pads around different faces of the inner shell, the firmware checks every direction at once. If Face 1 touches an empty air gap (εr ≈ 1.0) while Face 2 and Face 3 press against wet copra shells (εr ≈ 7.4), the firmware automatically rejects the air-gap face and registers the true wet-kernel reading!
+3. Sensor Fusion: Combining Air & Contact Signals
+The ESP32 firmware continuously cross-references the surface dielectric readings from the copper-foil pads against the equilibrium moisture predicted by the internal SHT4x air sensor. This sensor fusion allows SafeHeap to distinguish between harmless temporary surface condensation (high surface spike, low internal equilibrium humidity) and dangerous, deep-seated kernel moisture inside the heap (high surface dielectric + sustained high interstitial humidity).
+04  |  FIVE CORE INNOVATIONS & V2.1 ENGINEERING UPGRADES
+SafeHeap v2.1 incorporates rigorous physics, chemical, and RF audits over initial prototype concepts—ensuring that every equation, power regulator, protective coating, and wireless link holds up under real-world agricultural deployment.
+Innovation 1: Dual-Mode Sensing (Interstitial Air + Multi-Channel Contact Dielectric)
+Internal Air Core: Sensirion SHT40/SHT45 logs interstitial Relative Humidity (RH) and ambient Temperature (T).
+Multi-Face Copper-Foil Array: 3 to 4 independent copper-tape electrodes line the inner wall of the 1.5mm 3D-printed shell, multiplexed to the ESP32's capacitive touch pins to exploit the wide dielectric delta between dry copra (εr ≈ 2.3), wet copra (εr ≈ 7.43), and air gaps (εr ≈ 1.0).
+Innovation 2: The 'Aflatoxin Clock' Predictive Firmware (Calibrated Copra Isotherm)
+Instead of waiting to trigger a generic static threshold alarm, each node runs a real-time biological countdown to mold spore germination based on validated agricultural thermodynamics:
+Explicit Wet-to-Dry Basis Conversion (v2.1 Audit Fix): Farmers measure moisture on a wet basis (M_wb), whereas thermodynamic isotherm equations compute dry-basis moisture (M_db). Using the exact conversion formula M_db = [M_wb / (100 - M_wb)] × 100, our critical 12.0% wet-basis spoilage threshold equals 13.64% dry basis. SafeHeap v2.1 explicitly converts between bases in firmware so the ±1 percentage point accuracy criterion is never violated.
+Three-Parameter Modified Henderson Model (Diamante, 1995): Rather than using a generic two-parameter grain equation in Kelvin, SafeHeap v2.1 implements Lemuel M. Diamante's empirically validated three-constant Modified Henderson isotherm specifically derived for Cocos nucifera (copra) in Celsius:    1 - ERH = exp[ -K · (T + C) · (M_e)^N ]Solving explicitly for Equilibrium Moisture Content (M_e) in real time allows the microcontroller to determine internal kernel wetness without destructive oven testing.
+Cumulative Biological Risk Integrator: Whenever M_e exceeds 12% wet basis (13.64% dry basis) and temperature exceeds 28°C, a time-temperature-moisture integration loop counts down the remaining hours before Aspergillus flavus germination begins (e.g., 'Zone 3 has 5 hours before mold germination begins').
+Innovation 3: Oleophobic ePTFE Armor & Isolated SHT4x Sub-Chamber
+Geodesic Outer Cage: Dual-shell 3D-printed ASA/ABS spherical enclosure with recessed vent channels engineered to survive mechanical raking and the crushing load of a 5-ton copra pile.
+Oleophobic ePTFE Membrane: Wraps the inner sensor core in expanded PTFE (Teflon) breathable film that passes water vapor while repelling coconut oil residue, organic dust, and rain.
+SHT4x Contamination Defense (v2.1 Audit Fix): While the main PCB is sealed with acrylic conformal coating to prevent SO2 acid corrosion during sulphur fumigation, liquid conformal coating vapors can wick into and permanently blind polymer humidity sensors. Therefore, the SHT4x sensor is mechanically isolated in an uncoated sub-chamber sealed with a PTFE O-ring.
+Pre-Deployment Yard Discovery Protocol: Target yards are audited prior to deployment to verify whether sulphur fumigation is used. For modern solar or biomass kilns that do not burn sulphur, heavy chemical shielding is bypassed to streamline manufacturing and lower unit cost.
+Innovation 4: Acoustic & Optical 'Find-Me' Hotspot Localization
+Sub-Surface Audio Beacon: Because GPS fails indoors and beneath dense biomass piles, each sphere integrates a 95dB piezo buzzer driven at its resonant frequency to punch audible alerts through dense layers of coconut shells.
+High-Lumen Visual Strobe: Integrated 3W high-intensity red LEDs flash through the translucent/vented shell.
+Zero-Coordinate Recovery: Yard workers never need to interpret complex 2D coordinate maps; when a zone enters the rot danger window, workers simply walk toward the beeping and flashing area of the pile and rake that exact section.
+Innovation 5: Zero-Literacy Yard Totem, 4G Vernacular IVR & Export Certificates
+Pole-Mounted Industrial Traffic Totem: The perimeter gateway drives a high-visibility 3-color industrial traffic light and siren box across the drying yard:  • GREEN: Safe drying curve across all zones.  • YELLOW: Uneven moisture gradient detected — turn/rake the heap soon.  • RED: Critical rot/Aflatoxin risk — immediate raking intervention required.
+Vernacular Voice & SMS Alerts (Tamil / Malayalam): When the Aflatoxin Clock breaches safety limits, the gateway triggers automated Twilio/Exotel IVR phone calls and SMS messages in Tamil, Malayalam, or local regional languages directly to the farmer's basic feature phone.
+Exporter Web Dashboard & Certification: A React + Firebase web portal logs batch-level drying curves and generates a tamper-proof 'Aflatoxin-Free Drying Certificate'—empowering farmers to prove quality and command higher prices from export mills.
+05  |  HARDWARE, POWER & WIRELESS MESH ARCHITECTURE (V2.1)
+Every component in SafeHeap v2.1 has been selected to survive high kiln temperatures, ultra-low-power deep-sleep duty cycles, and severe radio-frequency attenuation inside wet coconut biomass.
+Subsystem
+v2.1 Component Selection
+Engineering Function & Hardened v2.1 Rationale
+Node Microcontroller
+ESP32-C3 / ESP32-WROOM
+Executes Modified Henderson EMC math, manages capacitive touch pins, and handles short-hop mesh routing.
+Primary Air Sensor
+Sensirion SHT40 / SHT45
+High-accuracy interstitial RH and temperature logging; mechanically isolated via PTFE O-ring away from conformal coating.
+Contact Dielectric Sensor
+3–4 Multi-Channel Copper Foil Pads
+Lined inside the 1.5mm plastic shell; measures copra dielectric permittivity (εr: 2.3 dry vs. 7.43 wet) while rejecting air gaps.
+Power Cell & Charger
+LiFePO4 14500 Cell + TP5000
+Thermally stable lithium-iron-phosphate chemistry prevents thermal runaway or fire inside hot (60°C) drying kilns.
+Voltage Regulation
+Ultra-Low Iq LDO (TPS7A02 / HT7333-A)
+Draws ~25nA to 4µA quiescent current so 15–30 min deep-sleep duty cycling lasts an entire drying season without regulator drain.
+Hotspot Localization
+95dB Resonant Piezo + 3W Red LED
+Provides immediate sub-surface audio-visual pinpointing inside deep heaps without requiring GPS or 2D coordinate maps.
+Perimeter Gateway & Cloud
+ESP32 + SIM7600 (4G LTE Cat-1/M1) + Firebase
+Replaces sunsetting 2G SIM800L with reliable 4G LTE cellular backhaul; drives physical yard totem, Twilio IVR, and React portal.
+RF Propagation in Wet Biomass & Mesh Strategy
+Verified electromagnetic research on 2.4 GHz propagation through high-water-content biomass (Peden, 2021) demonstrates that RF attenuation can reach up to 30 dB for an Effective Water Path (EWP) of just 14mm. In a dense heap of wet copra, standard long-range Wi-Fi links fail. SafeHeap solves this via two architectural mechanisms:
+Ultra-Short-Hop Multi-Hop Mesh (<0.5m Spacing): Rather than forcing a buried ball to reach a distant router, nodes use ESP-NOW / BLE Mesh to hop data packets from ball to ball across short (<0.5 meter) intervals until reaching the perimeter gateway.
+Sub-GHz LoRa Pivot Option (865/868 MHz): For industrial yards stacking ultra-deep wet heaps, the node radio backbone can be paired with sub-GHz LoRa transceivers (865 MHz in India) to achieve superior penetration through wet organic mass.
+06  |  TEAM ROLES, DELEGATION & PROTOTYPING PLAN
+To maximize parallel execution during the hackathon and build a compelling working prototype, the team is structured into two synchronized tracks:
+Execution Track
+Core Responsibilities & Deliverables
+Key Milestones for Demo Day
+Track 1: Core Hardware, Firmware & Enclosure(Tech Lead & Hardware Engineers)
+• ESP32 firmware development: capacitive touch pin multiplexing, wet-to-dry basis conversion, and Modified Henderson EMC equation in C++.• ESP-NOW / BLE Mesh multi-hop packet routing & deep-sleep duty cycling.• 3D-printed geodesic spherical shell with recessed air vents, isolated SHT4x sub-chamber, ePTFE membrane, and 3–4 internal copper-foil pads.• Integration of 95dB piezo buzzer, 3W red strobe LED, and physical 3-color yard traffic totem.
+1. Live demo sphere showing real-time capacitance spike when a wet coconut shell presses against the plastic wall.2. Triggered 'Find-Me' audio/strobe alert + yard traffic light shifting from Green to Red.
+Track 2: Cloud, Web UI, Vernacular IVR & Pitch(Full-Stack & Business Leads)
+• React + Firebase real-time dashboard displaying spatial heap zones, temperature/moisture curves, and live Aflatoxin Clock countdowns.• 'Zero-Literacy' color-coded mobile/totem worker view.• Automated Twilio/Exotel IVR voice call & SMS integration in Tamil and Malayalam.• Tamper-proof 'Aflatoxin-Free Drying Certificate' PDF generator & financial ROI pitch deck (15%–20% loss recovery model).
+1. Live Tamil/Malayalam automated phone call ringing on stage when a simulated wet pocket breaches 12% moisture.2. One-click generation of an Exporter Quality Certificate on the React dashboard.
+Step-by-Step Guide to Building & Verifying the Prototype Ball
+Step 1 — Print the Dual-Hemisphere Shell: 3D-print two interlocking hemispheres in ASA or ABS with a 1.5mm wall thickness, recessed geodesic vent slots, and an internal O-ring seat for the SHT4x sensor.
+Step 2 — Stick & Wire the Copper Foil Pads: Cut 3 to 4 independent strips of adhesive copper foil tape and stick them flat against the inner curvature of the plastic shell. Solder thin jumper wires from each pad to dedicated capacitive touch pins on the ESP32.
+Step 3 — Seal the SHT4x & Membrane: Place the expanded PTFE breathable membrane over the internal vent window and seat the SHT4x sensor inside its isolated O-ring cavity (keeping it completely separate from any conformal coating on the main PCB).
+Step 4 — Two-Point Dielectric Calibration: Log raw ESP32 touch capacitance counts in open air (εr ≈ 1.0), pressed against dry copra at ~7% moisture (εr ≈ 2.3), and pressed against wet copra at >14% moisture (εr ≈ 7.43) to set the firmware contact thresholds.
+07  |  HACKATHON PITCH SCRIPT & JUDGES Q&A CHEAT SHEET
+Structured 3-Minute Pitch Flow
+0:00 – 0:30 | The Hook & Economic Pain: Start with the stakes: 'India is a global leader in coconut production, yet farmers lose 15% to 20% of their copra harvest value to uneven drying and invisible fungal rot. Worse, when wet pockets sit above 12% moisture at 30°C, Aspergillus flavus secretes Aflatoxin B1—a deadly carcinogen that gets entire export batches rejected.'
+0:30 – 1:00 | Why Existing Tech Fails: Explain the domain gap: 'Why haven't grain sensor balls like TeleSense solved this? Because copra isn't wheat. Half-cup coconut shells create huge air pockets that fool standard air humidity sensors. Sticky coconut oil blinds exposed vents in days, and sulphur fumigation eats copper circuits.'
+1:00 – 2:00 | The SafeHeap v2.1 Innovation: Hold up the prototype ball: 'Meet SafeHeap. Tossed directly into a 5-ton copra pile, it uses Dual-Mode Sensing. Inside, an ePTFE-shielded SHT4x measures interstitial air, while 4 copper-foil pads stuck inside the plastic wall act like a smartphone screen—measuring the dielectric constant of wet copra right through the plastic to reject air gaps. Our firmware converts wet-to-dry basis moisture and runs the Modified Henderson isotherm as a live Aflatoxin Clock, counting down the exact hours before mold germination.'
+2:00 – 2:35 | Inclusive Zero-Literacy Action (Live Demo): Trigger the alert on stage: 'When Zone 3 enters the danger window, rural workers don't need to read a graph. Our yard traffic light turns Red, the buried ball blasts a 95dB buzzer and red strobe so workers can walk straight to the sound, and the farmer's feature phone receives a live voice call in Tamil.'
+2:35 – 3:00 | Business Viability & Export Value: Close strong: 'At the end of drying, our React portal generates a tamper-proof Aflatoxin-Free Drying Certificate, helping farmers command premium export prices while recovering crores in lost harvest value.'
+Judges Technical Q&A Cheat Sheet (How to Crush Tough Questions)
+Q1: 'How can copper tape inside a plastic shell measure moisture without touching the coconut?'
+Answer: 'It works via capacitive fringe-field sensing—the exact same physics as your smartphone touchscreen detecting the water in your finger through solid glass. Water has a massive dielectric constant (~80), so wet copra has a relative permittivity of ~7.43 compared to ~2.3 for dry copra and 1.0 for air. Our ESP32 reads that capacitance shift right through the 1.5mm plastic wall, and by using 4 separate pads around the shell, we automatically ignore faces touching empty air pockets.'
+Q2: '2.4 GHz signals (Wi-Fi/BLE) get absorbed by water. How does your signal escape a wet copra pile?'
+Answer: 'That is a critical physics point—2.4 GHz attenuation in wet biomass can hit 30 dB per 14mm of effective water path. That is why we never ask a buried ball to reach a distant router. Instead, our balls form a dense multi-hop mesh (<0.5m hop spacing) to bounce packets out to the surface, and for deep industrial heaps, our architecture supports a sub-GHz 865 MHz LoRa radio layer for deep penetration.'
+Q3: 'Isn't putting lithium batteries inside a hot 60°C copra kiln a fire hazard?'
+Answer: 'Standard Li-ion (NMC/LiPo) batteries would be dangerous, which is why SafeHeap specifically uses a LiFePO4 (Lithium Iron Phosphate) 14500 cell paired with a TP5000 charger. LiFePO4 is chemically and thermally stable well past kiln drying temperatures and will not suffer thermal runaway. We also pair it with an ultra-low quiescent current regulator (TPS7A02 at 25nA) so the ball sleeps 99% of the time and lasts months on a charge.'
+Q4: 'How do you protect the humidity sensor if you spray conformal coating for sulphur fumes?'
+Answer: 'Liquid conformal coating vapors will ruin a polymer humidity sensor. In SafeHeap v2.1, only the main motherboard is conformal-coated; the SHT4x sensor is mechanically isolated in an uncoated sub-chamber sealed with a PTFE O-ring and protected from coconut oil and dust by an oleophobic expanded PTFE (Teflon) breathable membrane.'

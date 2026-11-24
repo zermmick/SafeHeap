@@ -1,0 +1,13 @@
+Teammate 1: Cloud Architecture & Data Pipeline
+Tech Stack to Learn: Firebase (Realtime Database or Firestore) and Node.js/Python.
+Gateway Integration: Set up the backend endpoint to catch the JSON payloads sent via 4G LTE (SIM7600) from your central ESP32 perimeter gateway.
+Mesh Data Handling: Build fail-safe logic to filter out duplicate mesh packets, as your nodes will wake from deep sleep every 15–30 minutes and bounce data across multiple nodes in the heap.
+Yard Monitor API: Create a low-latency real-time data stream that directly feeds the local yard monitor whenever the Aflatoxin Clock firmware detects a specific heap zone breaching the 12% moisture and 28°C threshold.
+Teammate 2: Zero-Literacy Yard UI & Exporter Dashboard
+Tech Stack to Learn: React.js, Firebase client SDKs, and frontend state management.
+Yard Monitor Interface (Core Focus): Design the "illiterate labor-friendly" screen to be displayed on a rugged monitor in the yard. This must completely avoid graphs, numbers, or text-heavy telemetry. It should act as a digital traffic-light map of the yard (Green = Safe, Yellow = Turn/Rake soon, Red = Immediate rot risk), allowing a worker to glance at the screen and know exactly which physical section of the pile to walk toward.
+Exporter Web Portal: Build a secondary desktop view for millers and exporters showing batch-level drying curves and generating the tamper-proof "Aflatoxin-Free Drying Certificate."
+Pitch, Strategy & Hardware Support Track 
+Teammate 3: Pitch Lead, Economics & Yard Audits
+Financial Modeling: Build the ROI argument for the pitch deck, demonstrating how a 15% to 20% reduction in post-harvest rot translates directly to recovered profits for farmers and premium export pricing.
+The Aflatoxin Narrative: Explain the biological "Aflatoxin Clock" (Aspergillus germination) to judges, translating your hardware's Equilibrium Moisture Content (EMC) math into a compelling, easy-to-understand business advantage.

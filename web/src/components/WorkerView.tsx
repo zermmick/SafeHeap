@@ -1,0 +1,205 @@
+import { useEffect, useState } from "react";
+import CrystalLattice, { nodeLayer, nodeLayerLabel, nodeState, type Layer } from "./CrystalLattice";
+import DemoPanel from "./DemoPanel";
+import type { DemoAction } from "../api";
+import type { SphereNode, TotemCommand, Zone } from "../data";
+
+export interface PingFlash {
+  id: string;
+  simulated: boolean;
+  at: number;
+}
+
+interface Props {
+  nodes: SphereNode[];
+  zones: Zone[];
+  totem: TotemCommand;
+  selected: string;
+  onSelect: (id: string) => void;
+  onRake: (id: string) => void;
+  onPing: (id: string) => void;
+  onDemo: (action: DemoAction) => void;
+  demoBusy: boolean;
+  ping: PingFlash | null;
+}
+
+const LAYERS: Array<{ id: Layer; label: string; hint: string }> = [
+  { id: "all", label: "ALL", hint: "30 balls" },
+  { id: "surface", label: "TOP", hint: "12 cm" },
+  { id: "mid", label: "MIDDLE", hint: "35 cm" },
+  { id: "bottom", label: "BOTTOM", hint: "75 cm" },
+];
+
+function RakeIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <path d="M5 3v11" />
+      <path d="M2 14h9" />
+      <path d="M3 14v5M6.5 14v5M10 14v5" />
+      <path d="M16 5l5 5M21 5l-5 5" />
+    </svg>
+  );
+}
+
+function BellIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <path d="M12 3a5 5 0 0 0-5 5v4l-2 3h14l-2-3V8a5 5 0 0 0-5-5Z" />
+      <path d="M10 18a2 2 0 0 0 4 0" />
+      <path d="M4 5 2 3M20 5l2-2" />
+    </svg>
+  );
+}
+
+function SirenIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+      <path d="M6 17a6 6 0 0 1 12 0Z" />
+      <path d="M3 17h18M4 21h16M12 4V2M5 7 3.5 5.5M19 7l1.5-1.5" />
+    </svg>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M12 2.6v2.4M12 19v2.4M2.6 12H5M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7" />
+    </svg>
+  );
+}
+
+export default function WorkerView({
+  nodes,
+  zones,
+  totem,
+  selected,
+  onSelect,
+  onRake,
+  onPing,
+  onDemo,
+  demoBusy,
+  ping,
+}: Props) {
+  const [layer, setLayer] = useState<Layer>("all");
+  const [drawer, setDrawer] = useState(false);
+
+  const node = nodes.find((item) => item.id === selected) ?? nodes[0];
+  const status = nodeState(node);
+  const needsAction = status === "risk" || status === "critical";
+  const alertCount = totem.activeAlertNodes.length;
+  const headline =
+    totem.color === "RED" ? "TURN THE HEAP NOW" : totem.color === "ORANGE" ? "TURN THE HEAP" : "YARD IS SAFE";
+  const stateText = needsAction ? "NEEDS RAKING" : status === "drying" ? "RAKED — DRYING" : "ALL CLEAR";
+
+  useEffect(() => {
+    if (!totem.alertActive) return;
+    if (needsAction) return;
+    const next = nodes.find((item) => totem.activeAlertNodes.includes(item.id));
+    if (next) onSelect(next.id);
+  }, [nodes, totem, needsAction, onSelect]);
+
+  return (
+    <div className="view worker-view">
+      <div className={`worker-totem ${totem.color.toLowerCase()}`} role="status" aria-live="polite">
+        <div className="worker-totem-main">
+          <span className="worker-lamp" aria-hidden="true" />
+          <h1>{headline}</h1>
+          {totem.alertActive && (
+            <span className="worker-siren">
+              <SirenIcon />
+            </span>
+          )}
+        </div>
+        <div className="worker-totem-sub">
+          <strong>
+            {alertCount ? `${alertCount} ball${alertCount > 1 ? "s" : ""} need attention` : "No ball needs attention"}
+          </strong>
+          <span className="worker-tag">{totem.color}</span>
+        </div>
+      </div>
+
+      <div className="worker-canvas">
+        <CrystalLattice
+          nodes={nodes}
+          zones={zones}
+          totem={totem}
+          selected={node.id}
+          onSelect={onSelect}
+          layer={layer}
+          pingedId={ping?.id ?? null}
+          pingAt={ping?.at ?? null}
+        />
+        <div className="worker-layers" role="group" aria-label="Depth layer">
+          {LAYERS.map((item) => (
+            <button
+              key={item.id}
+              className={layer === item.id ? "active" : ""}
+              onClick={() => setLayer(item.id)}
+              aria-pressed={layer === item.id}
+            >
+              {item.label}
+              <small>{item.hint}</small>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="worker-dock">
+        <div className="worker-card">
+          <div className="worker-card-id">
+            <span className="worker-zone">{node.zone}</span>
+            <span className="worker-layer">{nodeLayerLabel(node)}</span>
+          </div>
+          <span className={`worker-state ${status}`}>{stateText}</span>
+        </div>
+
+        <div className="worker-actions">
+          <button
+            className="worker-action primary"
+            onClick={() => onRake(node.id)}
+            disabled={!needsAction || demoBusy}
+          >
+            <RakeIcon />
+            <span>{node.raked ? "RAKED — DRYING" : "TURNED THE HEAP / RAKED"}</span>
+          </button>
+          <button className="worker-action secondary" onClick={() => onPing(node.id)}>
+            <BellIcon />
+            <span>FIND BALL (BUZZER / LED)</span>
+          </button>
+          <p className="worker-hint">
+            {ping && ping.id === node.id
+              ? ping.simulated
+                ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
+                : `Buzzer and LED on ${node.id} are active`
+              : needsAction
+                ? "Tap the button after you have turned this heap."
+                : "Tap any ball to find it in the yard."}
+          </p>
+        </div>
+      </div>
+
+      <button className="worker-gear" onClick={() => setDrawer(true)} aria-label="Open demo simulator">
+        <GearIcon />
+      </button>
+
+      {drawer && (
+        <div className="demo-drawer" role="dialog" aria-label="Demo simulator" onClick={() => setDrawer(false)}>
+          <div className="demo-sheet" onClick={(event) => event.stopPropagation()}>
+            <header>
+              <h2>Demo simulator</h2>
+              <button className="demo-close" onClick={() => setDrawer(false)}>
+                Close
+              </button>
+            </header>
+            <p className="fineprint">Hidden from the worker view. For the hackathon walkthrough only.</p>
+            <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
+            <p className="fineprint">
+              Totem {totem.color} · re-alert window {totem.realertSecs}s · sphere layer filter {nodeLayer(node)}
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

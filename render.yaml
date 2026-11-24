@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: safeheap
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: safeheap
+      - key: SAFEHEAP_REQUIRE_MONGODB
+        value: "true"
+      - key: SAFEHEAP_HOST
+        value: 0.0.0.0
