@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import CrystalLattice, { nodeLayer, nodeLayerLabel, nodeState, type Layer } from "./CrystalLattice";
 import DemoPanel from "./DemoPanel";
 import type { DemoAction } from "../api";
@@ -24,7 +24,7 @@ interface Props {
 }
 
 const LAYERS: Array<{ id: Layer; label: string; hint: string }> = [
-  { id: "all", label: "ALL", hint: "30 balls" },
+  { id: "all", label: "ALL", hint: "Every layer" },
   { id: "surface", label: "TOP", hint: "12 cm" },
   { id: "mid", label: "MIDDLE", hint: "35 cm" },
   { id: "bottom", label: "BOTTOM", hint: "75 cm" },
@@ -84,7 +84,10 @@ export default function WorkerView({
   const [layer, setLayer] = useState<Layer>("all");
   const [drawer, setDrawer] = useState(false);
 
-  const node = nodes.find((item) => item.id === selected) ?? nodes[0];
+  // Keep the cleared selection distinct from "nothing chosen yet". Falling back
+  // to the first sphere used to re-select it, so the camera could never pull out.
+  const active = selected ? nodes.find((item) => item.id === selected) ?? null : null;
+  const node = active ?? nodes[0];
   const status = nodeState(node);
   const needsAction = status === "risk" || status === "critical";
   const alertCount = totem.activeAlertNodes.length;
@@ -109,12 +112,32 @@ export default function WorkerView({
             ? "RAKE ACTION RECORDED"
             : "WITHIN PROTOTYPE BAND";
 
+  // Follow a *new* alert once, instead of re-selecting on every poll. Otherwise
+  // clearing the selection is immediately undone while the totem is alerting.
+  const alertKey = totem.activeAlertNodes.join("|");
+  const lastAlert = useRef("");
   useEffect(() => {
-    if (!totem.alertActive) return;
-    if (needsAction) return;
+    if (alertKey === lastAlert.current) return;
+    lastAlert.current = alertKey;
+    if (!alertKey) return;
     const next = nodes.find((item) => totem.activeAlertNodes.includes(item.id));
     if (next) onSelect(next.id);
-  }, [nodes, totem, needsAction, onSelect]);
+  }, [alertKey, nodes, totem.activeAlertNodes, onSelect]);
+
+  // Escape always returns the camera to the full yard.
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onSelect("");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, onSelect]);
+
+  function changeLayer(next: Layer) {
+    setLayer(next);
+    if (active && next !== "all" && nodeLayer(active) !== next) onSelect("");
+  }
 
   return (
     <div className="view worker-view">
@@ -145,7 +168,7 @@ export default function WorkerView({
           nodes={nodes}
           zones={zones}
           totem={totem}
-          selected={node.id}
+          selected={selected}
           onSelect={onSelect}
           layer={layer}
           pingedId={ping?.id ?? null}
@@ -156,7 +179,7 @@ export default function WorkerView({
             <button
               key={item.id}
               className={layer === item.id ? "active" : ""}
-              onClick={() => setLayer(item.id)}
+              onClick={() => changeLayer(item.id)}
               aria-pressed={layer === item.id}
             >
               {item.label}
@@ -164,6 +187,11 @@ export default function WorkerView({
             </button>
           ))}
         </div>
+        {active && (
+          <button className="worker-reset" onClick={() => onSelect("")}>
+            ← Reset view
+          </button>
+        )}
       </div>
 
       <div className="worker-dock">
@@ -179,12 +207,12 @@ export default function WorkerView({
           <button
             className="worker-action primary"
             onClick={() => onRake(node.id)}
-            disabled={!needsAction || demoBusy}
+            disabled={!active || !needsAction || demoBusy}
           >
             <RakeIcon />
             <span>{node.raked ? "RAKED — DRYING" : "TURNED THE HEAP / RAKED"}</span>
           </button>
-          <button className="worker-action secondary" onClick={() => onPing(node.id)}>
+          <button className="worker-action secondary" onClick={() => onPing(node.id)} disabled={!active}>
             <BellIcon />
             <span>FIND BALL (BUZZER / LED)</span>
           </button>

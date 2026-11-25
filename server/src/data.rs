@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::heap::{CollectionSummary, MeshGeometry, SphereNode, TotemCommand};
@@ -15,6 +17,46 @@ impl Default for Mode {
     }
 }
 
+/// One crop's moisture band, deserialized from `shared/thresholds.json`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropBand {
+    pub label: String,
+    // Read by the TypeScript yard board and simulation; kept here so a bad edit
+    // to the shared file fails the Rust build too.
+    #[allow(dead_code)]
+    pub target_low: f64,
+    #[allow(dead_code)]
+    pub target_high: f64,
+    pub watch_at: f64,
+    pub danger_at: f64,
+    /// Copra turns red at exactly `danger_at`; coco peat only above it.
+    pub danger_inclusive: bool,
+    /// Readings below this are red too (the coco peat over-dry limit).
+    pub low_at: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BandTable {
+    copra: CropBand,
+    peat: CropBand,
+}
+
+static BANDS: OnceLock<BandTable> = OnceLock::new();
+
+/// The same file the TypeScript UI imports, compiled into the binary so the
+/// simulation, the yard board and the API cannot drift apart.
+pub fn band(mode: Mode) -> &'static CropBand {
+    let table = BANDS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../shared/thresholds.json"))
+            .expect("shared/thresholds.json must stay valid")
+    });
+    match mode {
+        Mode::Copra => &table.copra,
+        Mode::Peat => &table.peat,
+    }
+}
+
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -24,20 +66,26 @@ impl Mode {
     }
 
     fn crop(self) -> &'static str {
-        match self {
-            Self::Copra => "Copra",
-            Self::Peat => "Coco peat",
-        }
+        band(self).label.as_str()
     }
 
-    fn status(self, emc: f64) -> Status {
-        match self {
-            Self::Copra if emc >= 12.0 => Status::Red,
-            Self::Copra if emc >= 10.5 => Status::Watch,
-            Self::Copra => Status::Green,
-            Self::Peat if emc > 18.0 || emc < 12.0 => Status::Red,
-            Self::Peat if emc >= 17.5 => Status::Watch,
-            Self::Peat => Status::Green,
+    /// The one status rule, applied to every reported moisture value.
+    pub fn status(self, moisture: f64) -> Status {
+        let spec = band(self);
+        if spec.low_at.is_some_and(|low| moisture < low) {
+            return Status::Red;
+        }
+        let over = if spec.danger_inclusive {
+            moisture >= spec.danger_at
+        } else {
+            moisture > spec.danger_at
+        };
+        if over {
+            Status::Red
+        } else if moisture >= spec.watch_at {
+            Status::Watch
+        } else {
+            Status::Green
         }
     }
 }
@@ -111,22 +159,23 @@ pub fn batch(mode: Mode) -> Batch {
         crop: mode.crop(),
         started: "20 Nov 2026, 06:40",
         weight_kg: 6000,
-        nodes: 30,
+        nodes: 27,
         hash: "Not generated",
         calibration: "Not reported by hardware",
     }
 }
 
-const META: [(&str, &str, &str); 9] = [
-    ("A1", "North apron", "Surface · 12 cm"),
-    ("A2", "North ridge", "Surface · 18 cm"),
-    ("A3", "North-east corner", "Surface · 14 cm"),
-    ("B1", "West wall", "Mid-core · 38 cm"),
-    ("B2", "Centre core", "Bottom · 76 cm"),
-    ("B3", "East wall", "Mid-core · 34 cm"),
-    ("C1", "South-west", "Bottom · 72 cm"),
-    ("C2", "South core", "Bottom · 80 cm"),
-    ("C3", "South-east", "Mid-core · 30 cm"),
+/// The nine plan cells of the yard, laid out as a 3 × 3 matrix.
+const META: [(&str, &str); 9] = [
+    ("A1", "North apron"),
+    ("A2", "North ridge"),
+    ("A3", "North-east corner"),
+    ("B1", "West wall"),
+    ("B2", "Centre core"),
+    ("B3", "East wall"),
+    ("C1", "South-west"),
+    ("C2", "South core"),
+    ("C3", "South-east"),
 ];
 
 const COPRA: [(f64, u32, f64); 9] = [
@@ -153,6 +202,9 @@ const PEAT: [(f64, u32, f64); 9] = [
     (30.9, 62, 15.6),
 ];
 
+/// Plan-cell pitch in the 3D scene, matching the lattice columns and rows.
+const ZONE_PITCH: f64 = 1.5;
+
 pub fn zones(mode: Mode, wet: bool) -> Vec<Zone> {
     let rows = match mode {
         Mode::Copra => COPRA,
@@ -161,26 +213,19 @@ pub fn zones(mode: Mode, wet: bool) -> Vec<Zone> {
 
     META.iter()
         .enumerate()
-        .map(|(i, (id, name, depth))| {
+        .map(|(i, (id, name))| {
             let (mut temp, mut rh, mut emc) = rows[i];
-            let x = (i % 3) as f64 - 1.0;
-            let z = (i / 3) as f64 - 1.0;
-            let y = if depth.contains("Surface") {
-                2.05
-            } else if depth.contains("Mid-core") {
-                1.35
-            } else {
-                0.62
-            };
             if wet && *id == "C2" {
                 temp = if mode == Mode::Copra { 34.9 } else { 32.8 };
                 rh = if mode == Mode::Copra { 93 } else { 89 };
                 emc = if mode == Mode::Copra { 16.8 } else { 22.4 };
             }
+            let x = (i % 3) as f64 - 1.0;
+            let z = (i / 3) as f64 - 1.0;
             Zone {
                 id,
                 name,
-                depth,
+                depth: "Plan cell · 3 layers",
                 temp,
                 rh,
                 emc,
@@ -194,7 +239,7 @@ pub fn zones(mode: Mode, wet: bool) -> Vec<Zone> {
                 battery: 3.12 + ((i * 7) % 9) as f64 / 100.0,
                 rssi: -58 - ((i * 5) % 22) as i32,
                 status: mode.status(emc),
-                position: [x * 2.35, y, z * 2.35],
+                position: [x * ZONE_PITCH, 1.35, z * ZONE_PITCH],
             }
         })
         .collect()
@@ -284,5 +329,17 @@ mod tests {
     fn peat_uses_the_export_band() {
         let peat = zones(Mode::Peat, false);
         assert!(peat.iter().all(|z| z.emc >= 15.0 && z.emc <= 18.0));
+    }
+
+    #[test]
+    fn moisture_bands_come_from_the_shared_file() {
+        assert_eq!(band(Mode::Copra).target_low, 6.0);
+        assert_eq!(band(Mode::Copra).danger_at, 12.0);
+        assert_eq!(band(Mode::Peat).low_at, Some(12.0));
+        assert!(matches!(Mode::Copra.status(10.5), Status::Watch));
+        assert!(matches!(Mode::Copra.status(12.0), Status::Red));
+        assert!(matches!(Mode::Peat.status(11.9), Status::Red));
+        assert!(matches!(Mode::Peat.status(18.0), Status::Watch));
+        assert!(matches!(Mode::Peat.status(18.1), Status::Red));
     }
 }

@@ -1,0 +1,22 @@
+{
+  "source": "Copra: FAO sun/hot-air drying limit <=12% wb, 6-7% wb storage target. Coco peat: 15-18% wb export operating band.",
+  "awGate": 0.82,
+  "copra": {
+    "label": "Copra",
+    "targetLow": 6,
+    "targetHigh": 7,
+    "watchAt": 10.5,
+    "dangerAt": 12,
+    "dangerInclusive": true,
+    "lowAt": null
+  },
+  "peat": {
+    "label": "Coco peat",
+    "targetLow": 15,
+    "targetHigh": 18,
+    "watchAt": 17.5,
+    "dangerAt": 18,
+    "dangerInclusive": false,
+    "lowAt": 12
+  }
+}
