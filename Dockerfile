@@ -1,12 +1,16 @@
 FROM oven/bun:1 AS web-build
-WORKDIR /build/web
-COPY web/package.json web/bun.lock ./
-RUN bun install --frozen-lockfile
-COPY web/ ./
-RUN bun run build
+WORKDIR /build
+COPY web/package.json web/bun.lock ./web/
+RUN cd web && bun install --frozen-lockfile
+# The web build imports ../../shared/thresholds.json, so the shared bands must
+# sit beside web/ in the image exactly as they do in the repository.
+COPY shared/ ./shared/
+COPY web/ ./web/
+RUN cd web && bun run build
 
 FROM rust:1.100-slim-bookworm AS api-build
 WORKDIR /build
+COPY shared/ ./shared/
 COPY server/ ./server/
 RUN cargo build --release --locked --manifest-path server/Cargo.toml
 
