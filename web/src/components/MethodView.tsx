@@ -1,4 +1,4 @@
-import type { Mode } from "../data";
+import { thresholds, type Mode } from "../data";
 
 const STEPS = [
   {
@@ -21,8 +21,9 @@ const STEPS = [
 const ARCH = ["ESP32-C3 sphere · planned", "ESP-NOW · planned", "ESP32-C3 hub · planned", "Rust API · Render", "Atlas + website"];
 
 export default function MethodView({ mode }: { mode: Mode }) {
-  const target = mode === "copra" ? "6–7% wb" : "15–18% wb";
-  const danger = mode === "copra" ? "above 12% wb" : "above 18% or below 12%";
+  const spec = thresholds(mode);
+  const target = `${spec.targetLow}–${spec.targetHigh}% wb`;
+  const danger = mode === "copra" ? `above ${spec.dangerAt}% wb` : `above ${spec.dangerAt}% or below ${spec.lowAt}%`;
 
   return (
     <div className="view method">
@@ -87,7 +88,7 @@ export default function MethodView({ mode }: { mode: Mode }) {
         <article className="panel">
           <h2>What this prototype does</h2>
           <ul className="ticks">
-            <li>Shows a sample 30-position 3D lattice and demo controls</li>
+            <li>Shows a sample 27-position 3D lattice and demo controls</li>
             <li>Connects the website to the Rust API and Atlas</li>
             <li>Prints a process-record preview</li>
           </ul>

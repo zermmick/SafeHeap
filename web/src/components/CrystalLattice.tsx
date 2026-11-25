@@ -16,7 +16,7 @@ const SOLID = {
 };
 
 /** Overview framing used when nothing is selected. */
-const OVERVIEW_POSITION = new THREE.Vector3(9.6, 8.9, 11.2);
+const OVERVIEW_POSITION = new THREE.Vector3(8.2, 7.4, 9.6);
 const OVERVIEW_TARGET = new THREE.Vector3(0, 1.9, 0);
 /** How close the camera parks to an inspected sphere, in scene units. */
 const FOCUS_DISTANCE = 4.3;
@@ -233,7 +233,7 @@ interface OrbitControlsHandle {
  * Flies the camera to the inspected sphere and back out again. The animation
  * is abandoned the moment the visitor drags, so orbiting is never fought.
  */
-function CameraRig({ focus }: { focus: SphereNode | null }) {
+function CameraRig({ focus, resetView = 0 }: { focus: SphereNode | null; resetView?: number }) {
   const camera = useThree((state) => state.camera);
   const controls = useThree((state) => state.controls) as unknown as OrbitControlsHandle | null;
   const focusRef = useRef<SphereNode | null>(focus);
@@ -257,6 +257,20 @@ function CameraRig({ focus }: { focus: SphereNode | null }) {
     controls.addEventListener("start", handler);
     return () => controls.removeEventListener("start", handler);
   }, [controls]);
+
+  // Explicit reset: fly back to the overview even while a sphere is selected.
+  const lastReset = useRef(resetView);
+  useEffect(() => {
+    if (!controls || resetView === lastReset.current) return;
+    lastReset.current = resetView;
+    animation.current = {
+      from: camera.position.clone(),
+      to: OVERVIEW_POSITION.clone(),
+      fromTarget: controls.target.clone(),
+      toTarget: OVERVIEW_TARGET.clone(),
+      t: 0,
+    };
+  }, [resetView, controls, camera]);
 
   useEffect(() => {
     if (!controls) return;
@@ -337,10 +351,40 @@ function LatticeBonds({ nodes, layer }: { nodes: SphereNode[]; layer: Layer }) {
   );
 }
 
+/**
+ * A trellis drawn at every depth layer plus a floor grid, aligned with the
+ * lattice cells. It is derived from the nodes so the live 3 × 3 × 3 yard and
+ * a resized simulation lattice both line up.
+ */
+function LayerTrellis({ nodes }: { nodes: SphereNode[] }) {
+  const geometry = useMemo(() => {
+    const xs = [...new Set(nodes.map((node) => node.position[0]))].sort((a, b) => a - b);
+    const zs = [...new Set(nodes.map((node) => node.position[2]))].sort((a, b) => a - b);
+    const ys = [...new Set(nodes.map((node) => node.position[1]))];
+    const gridAt = (y: number) => {
+      const positions: number[] = [];
+      if (!xs.length || !zs.length) return positions;
+      for (const z of zs) positions.push(xs[0], y, z, xs[xs.length - 1], y, z);
+      for (const x of xs) positions.push(x, y, zs[0], x, y, zs[zs.length - 1]);
+      return positions;
+    };
+    const positions = [...ys.flatMap((y) => gridAt(y)), ...gridAt(0.012)];
+    const buffer = new THREE.BufferGeometry();
+    buffer.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    return buffer;
+  }, [nodes]);
+
+  return (
+    <lineSegments geometry={geometry} raycast={() => {}}>
+      <lineBasicMaterial color="#b09a76" transparent opacity={0.42} depthWrite={false} />
+    </lineSegments>
+  );
+}
+
 function HeapShell() {
   return (
     <group position={[0, 1.95, 0]}>
-      <RoundedBox args={[6.9, 3.9, 5.9]} radius={0.22} smoothness={2} raycast={() => {}}>
+      <RoundedBox args={[5.2, 3.9, 5.2]} radius={0.22} smoothness={2} raycast={() => {}}>
         <meshStandardMaterial color="#c3a276" transparent opacity={0.1} roughness={1} depthWrite={false} />
         <Edges color="#9f8057" />
       </RoundedBox>
@@ -365,7 +409,7 @@ function YardTotem({ command }: { command: TotemCommand }) {
   });
 
   return (
-    <group position={[3.6, 0, 3.45]}>
+    <group position={[3.4, 0, 2.9]}>
       <mesh position={[0, 0.2, 0]} castShadow>
         <boxGeometry args={[0.94, 0.4, 0.94]} />
         <meshStandardMaterial color="#17241d" roughness={0.65} />
@@ -430,6 +474,7 @@ export default function CrystalLattice({
   layer,
   pingedId,
   pingAt,
+  resetView = 0,
 }: {
   nodes: SphereNode[];
   zones: Zone[];
@@ -439,6 +484,7 @@ export default function CrystalLattice({
   layer: Layer;
   pingedId: string | null;
   pingAt: number | null;
+  resetView?: number;
 }) {
   const visible = layer === "all" ? nodes : nodes.filter((node) => nodeLayer(node) === layer);
   const focus = visible.find((node) => node.id === selected) ?? null;
@@ -447,10 +493,11 @@ export default function CrystalLattice({
     <Canvas
       shadows={{ type: THREE.PCFShadowMap }}
       dpr={[1, 1.65]}
-      camera={{ position: [9.6, 8.9, 11.2], fov: 40, near: 0.1, far: 80 }}
+      camera={{ position: [8.2, 7.4, 9.6], fov: 40, near: 0.1, far: 80 }}
       gl={{ antialias: true }}
     >
       <color attach="background" args={["#eee5d3"]} />
+      <fog attach="fog" args={["#eee5d3", 15, 40]} />
       <ambientLight intensity={0.82} />
       <directionalLight
         position={[7, 10, 5]}
@@ -471,6 +518,7 @@ export default function CrystalLattice({
         </mesh>
         <gridHelper args={[9.4, 9, "#c9b694", "#ded0b8"]} position={[0, 0.005, 0]} />
         <FloorLabels zones={zones} />
+        <LayerTrellis nodes={nodes} />
         <HeapShell />
         <YardTotem command={totem} />
         <LatticeBonds nodes={nodes} layer={layer} />
@@ -494,7 +542,7 @@ export default function CrystalLattice({
         />
       </Suspense>
 
-      <CameraRig focus={focus} />
+      <CameraRig focus={focus} resetView={resetView} />
 
       <OrbitControls
         makeDefault

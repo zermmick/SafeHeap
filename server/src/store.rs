@@ -163,7 +163,7 @@ mod tests {
 
         let nodes = build_nodes(Mode::Copra, false, &restored);
         assert_eq!(nodes.iter().filter(|node| node.detected).count(), 1);
-        assert_eq!(collection_summary(&nodes).left, 29);
+        assert_eq!(collection_summary(&nodes).left, 26);
 
         let _ = std::fs::remove_file(&path);
     }

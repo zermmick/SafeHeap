@@ -12,7 +12,7 @@ const H = 280;
 const PAD = { l: 44, r: 18, t: 18, b: 34 };
 
 export default function DryingCurve({ points, mode, frame }: Props) {
-  const { danger, targetLow, targetHigh } = thresholds(mode);
+  const { dangerAt: danger, targetLow, targetHigh } = thresholds(mode);
   const maxY = 50;
   const x = (i: number) => PAD.l + (i / (points.length - 1)) * (W - PAD.l - PAD.r);
   const y = (v: number) => PAD.t + (1 - v / maxY) * (H - PAD.t - PAD.b);

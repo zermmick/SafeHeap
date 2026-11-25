@@ -38,12 +38,15 @@ interface Props {
   onResetCollection: () => void;
 }
 
-const LAYERS: Array<{ id: Layer; label: string; hint: string }> = [
-  { id: "all", label: "All layers", hint: "30 spheres" },
-  { id: "surface", label: "Surface", hint: "~12 cm" },
-  { id: "mid", label: "Mid-core", hint: "~35 cm" },
-  { id: "bottom", label: "Bottom", hint: "~75 cm" },
-];
+function layerOptions(nodes: SphereNode[]): Array<{ id: Layer; label: string; hint: string }> {
+  const count = (id: Layer) => nodes.filter((n) => id === "all" || nodeLayer(n) === id).length;
+  return [
+    { id: "all", label: "All layers", hint: `${count("all")} spheres` },
+    { id: "surface", label: "Surface", hint: `${count("surface")} · ~12 cm` },
+    { id: "mid", label: "Mid-core", hint: `${count("mid")} · ~35 cm` },
+    { id: "bottom", label: "Bottom", hint: `${count("bottom")} · ~75 cm` },
+  ];
+}
 
 const LEGEND: Array<{ state: NodeState; label: string; color: string }> = [
   { state: "unknown", label: "Awaiting data", color: "#98A2A0" },
@@ -144,6 +147,11 @@ export default function YardView({
   const telemetry = activeNode?.telemetry ?? null;
   const activeState = activeNode ? nodeState(activeNode) : "unknown";
   const { targetLow, targetHigh } = thresholds(mode);
+  const layers = layerOptions(nodes);
+  // The lattice dimensions come from the nodes, so the caption follows the API.
+  const gridDims = [0, 1, 2]
+    .map((axis) => Math.max(0, ...nodes.map((n) => n.grid[axis] ?? 0)) + 1)
+    .join(" × ");
 
   const visible = layer === "all" ? nodes : nodes.filter((n) => nodeLayer(n) === layer);
   const visibleZones = new Set(visible.map((n) => n.zone)).size;
@@ -201,7 +209,9 @@ export default function YardView({
           <p className="eyebrow">
             {batch.yard} · {mode === "copra" ? "Copra mode" : "Coco peat mode"}
           </p>
-          <h1>Thirty configured positions in one crystal lattice.</h1>
+          <h1>
+            {nodes.length} configured positions in one {gridDims} crystal lattice.
+          </h1>
           <p className="lede">
             Orbit the planned heap and inspect each configured slot. The 3D preview highlights reported readings that
             cross prototype thresholds; physical yard alerts are not connected.
@@ -238,8 +248,8 @@ export default function YardView({
             <div>
               <h2>Crystal lattice</h2>
               <p>
-                Planned host {mesh.hostId} · {(mesh.pitchM * 100).toFixed(0)} cm pitch · 5 × 2 × 3 grid · tap a sphere
-                to inspect
+                Planned host {mesh.hostId} · {(mesh.pitchM * 100).toFixed(0)} cm pitch · {gridDims} grid · tap a
+                sphere to inspect
               </p>
             </div>
             <div className="legend">
@@ -252,7 +262,7 @@ export default function YardView({
           </div>
 
           <div className="layer-switch" role="group" aria-label="Depth layer">
-            {LAYERS.map((item) => (
+            {layers.map((item) => (
               <button
                 key={item.id}
                 className={layer === item.id ? "active" : ""}
@@ -326,13 +336,9 @@ export default function YardView({
 
           <div className="scene-caption">
             <span>
-              {visible.length} spheres · {visibleZones} zones · {LAYERS.find((l) => l.id === layer)?.label}
+              {visible.length} spheres · {visibleZones} zones · {layers.find((l) => l.id === layer)?.label}
             </span>
-            <span>
-              {mode === "copra"
-                ? "Green within prototype band · orange watch · yellow rake recorded · red prototype critical"
-                : "Green within prototype band · orange watch · yellow rake recorded · red prototype critical"}
-            </span>
+            <span>Green within prototype band · orange watch · yellow rake recorded · red prototype critical</span>
             <span className="live-note">
               <i className={`status-dot ${waitingForMoisture ? "WATCH" : "GREEN"}`} />
               {waitingForHardware ? "No sensor packets" : `${moistureReported}/${collection.expected} moisture readings`}

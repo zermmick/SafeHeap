@@ -15,14 +15,16 @@ import WorkerView, { type PingFlash } from "./components/WorkerView";
 import ExporterView from "./components/ExporterView";
 import MethodView from "./components/MethodView";
 import Certificate from "./components/Certificate";
+import SimulationView from "./components/SimulationView";
 
-type Tab = "yard" | "worker" | "exporter" | "method";
+type Tab = "yard" | "worker" | "exporter" | "simulation" | "method";
 type LoadState = "loading" | "ready" | "waking" | "error";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "yard", label: "Yard monitor" },
   { id: "worker", label: "Worker tab" },
   { id: "exporter", label: "Exporter portal" },
+  { id: "simulation", label: "Simulation" },
   { id: "method", label: "How it works" },
 ];
 
@@ -397,6 +399,7 @@ export default function App() {
                 onOpenCertificate={() => setCertOpen(true)}
               />
             )}
+            {tab === "simulation" && <SimulationView mode={mode} onMode={setMode} />}
             {tab === "method" && <MethodView mode={mode} />}
           </>
         )}

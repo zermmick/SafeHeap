@@ -21,7 +21,7 @@ the database is not configured or reachable.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | Service version and current storage (`mongodb` or `local-json`) |
-| GET | `/api/batches/{id}?mode=copra\|peat&wet=true\|false` | Batch metadata, 30 lattice nodes with host-relative offsets, mesh geometry, risk bands, collection counts, curve |
+| GET | `/api/batches/{id}?mode=copra\|peat&wet=true\|false` | Batch metadata, 27 lattice nodes with host-relative offsets, mesh geometry, risk bands, collection counts, curve |
 | POST | `/api/ingest` | Accept 1–500 gateway readings; deduplicate by batch, sphere, and sequence |
 | POST | `/api/heap/nodes/{id}/rake` | Record a raking action |
 | POST | `/api/heap/nodes/{id}/ping` | Ask the gateway to locate a sphere |

@@ -1,4 +1,4 @@
-//! Crystal-lattice heap model: 30 spheres on a 5 x 2 x 3 orthogonal lattice,
+//! Crystal-lattice heap model: 27 spheres on a 3 x 3 x 3 orthogonal lattice,
 //! the raking state machine, the yard totem command, and gateway dispatch.
 
 use std::collections::{HashMap, HashSet};
@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::data::{self, Mode};
+use crate::data::{Mode, Status};
 
 pub const GATEWAY_TOTEM_URL: &str = "http://127.0.0.1:8099/api/totem";
 pub const GATEWAY_PING_URL: &str = "http://127.0.0.1:8099/api/ping";
@@ -100,24 +100,21 @@ pub struct TotemCommand {
 }
 
 impl Mode {
-    /// Risk comes from sensor telemetry only: the moisture band for the crop.
+    /// Risk comes from sensor telemetry only; the shared band decides the line.
     pub fn risk_level(self, moisture: f64) -> RiskLevel {
-        match self {
-            Mode::Copra if moisture >= 12.0 => RiskLevel::Critical,
-            Mode::Copra if moisture >= 10.5 => RiskLevel::Risk,
-            Mode::Copra => RiskLevel::Normal,
-            Mode::Peat if moisture > 18.0 || moisture < 12.0 => RiskLevel::Critical,
-            Mode::Peat if moisture >= 17.5 => RiskLevel::Risk,
-            Mode::Peat => RiskLevel::Normal,
+        match self.status(moisture) {
+            Status::Red => RiskLevel::Critical,
+            Status::Watch => RiskLevel::Risk,
+            Status::Green => RiskLevel::Normal,
         }
     }
 }
 
-const COLS: usize = 5;
-const ROWS: usize = 2;
-const X_ORIGIN: f64 = -2.3;
-const X_STEP: f64 = 1.15;
-const Z_ROW: [f64; ROWS] = [-2.05, 2.05];
+const COLS: usize = 3;
+const ROWS: usize = 3;
+const X_ORIGIN: f64 = -1.5;
+const X_STEP: f64 = 1.5;
+const Z_ROW: [f64; ROWS] = [-1.5, 0.0, 1.5];
 const LAYER_Y: [f64; 3] = [3.35, 2.0, 0.7];
 const LAYERS: [Layer; 3] = [Layer::Surface, Layer::Mid, Layer::Bottom];
 
@@ -131,9 +128,8 @@ const LAYERS: [Layer; 3] = [Layer::Surface, Layer::Mid, Layer::Bottom];
 /// touchable on a tablet; `offset_m` and `distance_m` describe configured values.
 pub const PITCH_M: f64 = 0.2;
 pub const RANGE_M: f64 = 1.0;
-/// Grid cell of the host sphere: middle column, front row, mid-core layer, so
-/// the host is as close to the centre of the trellis as a lattice cell allows.
-pub const HOST_GRID: [usize; 3] = [2, 0, 1];
+/// Grid cell of the host sphere: centre column, centre row, mid-core layer.
+pub const HOST_GRID: [usize; 3] = [1, 1, 1];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,10 +192,12 @@ pub fn mesh() -> MeshGeometry {
 }
 
 /// Zone assignment per lattice cell (row-major: index = row * COLS + col).
-const LAYER_ZONES: [[&str; 10]; 3] = [
-    ["A1", "A1", "A2", "A2", "A3", "A1", "A1", "A2", "A3", "A3"],
-    ["B1", "B1", "B3", "B3", "C3", "B1", "B1", "B3", "C3", "C3"],
-    ["B2", "B2", "C1", "C1", "C2", "B2", "B2", "C1", "C2", "C2"],
+/// One 3 × 3 matrix per depth layer, so every plan cell A1–C3 holds exactly
+/// one sphere on each layer.
+const LAYER_ZONES: [[&str; 9]; 3] = [
+    ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"],
+    ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"],
+    ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"],
 ];
 
 #[derive(Clone, Debug)]
@@ -212,7 +210,7 @@ pub struct NodeSpec {
 }
 
 pub fn layout() -> Vec<NodeSpec> {
-    let mut specs = Vec::with_capacity(30);
+    let mut specs = Vec::with_capacity(27);
     let mut ordinals: HashMap<&'static str, usize> = HashMap::new();
     for (layer_index, zones) in LAYER_ZONES.iter().enumerate() {
         for (cell, zone) in zones.iter().enumerate() {
@@ -743,14 +741,14 @@ mod tests {
     #[test]
     fn trellis_fits_the_one_metre_mesh_budget() {
         let geometry = mesh();
-        assert_eq!(geometry.sphere_count, 30);
+        assert_eq!(geometry.sphere_count, 27);
         assert_eq!(geometry.host_id, host_id());
         assert!(!geometry.host_id.is_empty());
         assert!(geometry.max_from_host_m <= 0.5, "{geometry:?}");
         assert!(geometry.max_pair_m < RANGE_M, "{geometry:?}");
         assert!(geometry.within_budget);
 
-        let nodes = build_nodes(data::Mode::Copra, false, &HeapRuntime::default());
+        let nodes = build_nodes(Mode::Copra, false, &HeapRuntime::default());
         let hosts: Vec<_> = nodes.iter().filter(|node| node.host).collect();
         assert_eq!(hosts.len(), 1, "exactly one host sphere");
         assert_eq!(hosts[0].distance_m, 0.0);
@@ -775,13 +773,22 @@ mod tests {
     }
 
     #[test]
-    fn lattice_is_a_full_5x2x3_crystal() {
+    fn lattice_is_a_full_3x3x3_crystal() {
         let specs = layout();
-        assert_eq!(specs.len(), 30);
+        assert_eq!(specs.len(), 27);
         let mut cells: Vec<[usize; 3]> = specs.iter().map(|spec| spec.grid).collect();
         cells.sort();
         cells.dedup();
-        assert_eq!(cells.len(), 30);
+        assert_eq!(cells.len(), 27);
+        // Every layer is a complete 3 × 3 matrix with one sphere per plan cell.
+        for layer in 0..3 {
+            let zones: HashSet<&str> = specs
+                .iter()
+                .filter(|spec| spec.grid[2] == layer)
+                .map(|spec| spec.zone)
+                .collect();
+            assert_eq!(zones.len(), 9);
+        }
         assert!(specs.iter().all(|spec| spec.position[1] > 0.0));
         let layers: std::collections::HashSet<usize> =
             specs.iter().map(|spec| spec.grid[2]).collect();
@@ -893,7 +900,7 @@ mod tests {
                 summary.collected,
                 summary.left
             ),
-            (30, 0, 0, 30)
+            (27, 0, 0, 27)
         );
 
         collect(&mut rt, Mode::Copra, false, "A1-1", CollectionSource::Qr).unwrap();
@@ -901,7 +908,7 @@ mod tests {
         let nodes = build_nodes(Mode::Copra, false, &rt);
         let summary = collection_summary(&nodes);
         assert_eq!(summary.collected, 1);
-        assert_eq!(summary.left, 29);
+        assert_eq!(summary.left, 26);
         let node = nodes.iter().find(|node| node.id == "A1-1").unwrap();
         assert_eq!(node.collection_source, Some(CollectionSource::Qr));
         assert!(collect(&mut rt, Mode::Copra, false, "ZZ-9", CollectionSource::Qr).is_none());
