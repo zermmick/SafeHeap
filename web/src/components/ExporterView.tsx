@@ -35,17 +35,15 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
       <div className="section-head">
         <div>
           <p className="eyebrow">Exporter portal · {batch.id}</p>
-          <h1>Every batch leaves a record.</h1>
+          <h1>Show a buyer how the batch dried.</h1>
           <p className="lede">
-            View sensor reports as they arrive. The curve below is still an illustrative profile until the hub supplies history.
+            Reports arrive per sphere, and the process record lists them next to the batch. The curve below is an
+            illustrative profile until the hub supplies history, and nothing here is signed yet.
           </p>
         </div>
         <div className="head-actions">
-          <button className="btn btn-ghost" onClick={onOpenCertificate}>
-            Preview process record
-          </button>
           <button className="btn btn-primary" onClick={onOpenCertificate}>
-            Print record
+            Open process record
           </button>
         </div>
       </div>

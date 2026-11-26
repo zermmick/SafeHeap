@@ -33,6 +33,27 @@ export function nodeLayerLabel(node: SphereNode): string {
   return "BOTTOM";
 }
 
+/**
+ * Brick courses: alternate depth layers sit half a cell to the side of the one
+ * below, so no sphere hides straight under the one above it. The half-cell is
+ * taken from the drawn column pitch, so a resized simulation lattice staggers
+ * by its own spacing. This composes the scene only; the plan offsets the API
+ * reports stay on the configured 20 cm grid.
+ */
+function brickCourses(nodes: SphereNode[]): SphereNode[] {
+  if (!nodes.some((node) => node.grid[2] % 2 === 1)) return nodes;
+  const xs = [...new Set(nodes.filter((node) => node.grid[2] === 0).map((node) => node.position[0]))].sort(
+    (a, b) => a - b,
+  );
+  if (xs.length < 2) return nodes;
+  const half = (xs[xs.length - 1] - xs[0]) / (xs.length - 1) / 2;
+  return nodes.map((node) => {
+    if (node.grid[2] % 2 === 0) return node;
+    const [x, y, z] = node.position;
+    return { ...node, position: [x + half, y, z] as [number, number, number] };
+  });
+}
+
 export function nodeState(node: SphereNode): NodeState {
   if (!node.simulated && (!node.detected || node.telemetry?.moistureWetBasisPct == null)) return "unknown";
   if (node.riskLevel === "NORMAL") return "stable";
@@ -352,23 +373,34 @@ function LatticeBonds({ nodes, layer }: { nodes: SphereNode[]; layer: Layer }) {
 }
 
 /**
- * A trellis drawn at every depth layer plus a floor grid, aligned with the
- * lattice cells. It is derived from the nodes so the live 3 × 3 × 3 yard and
- * a resized simulation lattice both line up.
+ * A trellis drawn at every depth course plus a floor grid on the plan cells.
+ * Alternate courses are offset by half a cell, so each course gets its own
+ * frame instead of one rectangle shared by all three depths.
  */
 function LayerTrellis({ nodes }: { nodes: SphereNode[] }) {
   const geometry = useMemo(() => {
-    const xs = [...new Set(nodes.map((node) => node.position[0]))].sort((a, b) => a - b);
-    const zs = [...new Set(nodes.map((node) => node.position[2]))].sort((a, b) => a - b);
-    const ys = [...new Set(nodes.map((node) => node.position[1]))];
-    const gridAt = (y: number) => {
+    const courses = new Map<number, SphereNode[]>();
+    for (const node of nodes) {
+      const course = courses.get(node.position[1]);
+      if (course) course.push(node);
+      else courses.set(node.position[1], [node]);
+    }
+    const axes = (course: SphereNode[]) => ({
+      xs: [...new Set(course.map((node) => node.position[0]))].sort((a, b) => a - b),
+      zs: [...new Set(course.map((node) => node.position[2]))].sort((a, b) => a - b),
+    });
+    const frame = ({ xs, zs }: ReturnType<typeof axes>, y: number) => {
       const positions: number[] = [];
       if (!xs.length || !zs.length) return positions;
       for (const z of zs) positions.push(xs[0], y, z, xs[xs.length - 1], y, z);
       for (const x of xs) positions.push(x, y, zs[0], x, y, zs[zs.length - 1]);
       return positions;
     };
-    const positions = [...ys.flatMap((y) => gridAt(y)), ...gridAt(0.012)];
+    const layers = [...courses.entries()].sort((a, b) => a[0] - b[0]);
+    const positions = layers.flatMap(([y, course]) => frame(axes(course), y));
+    // The floor grid marks the plan cells, so it follows the lowest course.
+    const plan = layers.length ? axes(layers[0][1]) : { xs: [], zs: [] };
+    positions.push(...frame(plan, 0.012));
     const buffer = new THREE.BufferGeometry();
     buffer.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     return buffer;
@@ -384,7 +416,7 @@ function LayerTrellis({ nodes }: { nodes: SphereNode[] }) {
 function HeapShell() {
   return (
     <group position={[0, 1.95, 0]}>
-      <RoundedBox args={[5.2, 3.9, 5.2]} radius={0.22} smoothness={2} raycast={() => {}}>
+      <RoundedBox args={[5.6, 3.9, 5.2]} radius={0.22} smoothness={2} raycast={() => {}}>
         <meshStandardMaterial color="#c3a276" transparent opacity={0.1} roughness={1} depthWrite={false} />
         <Edges color="#9f8057" />
       </RoundedBox>
@@ -426,7 +458,7 @@ function YardTotem({ command }: { command: TotemCommand }) {
         <sphereGeometry args={[0.46, 18, 18]} />
         <meshBasicMaterial ref={glow} color={color} transparent opacity={0.14} depthWrite={false} />
       </mesh>
-      <Html position={[0, 2.75, 0]} center distanceFactor={11} style={{ pointerEvents: "none" }}>
+      <Html position={[1.05, 2.1, 0]} center distanceFactor={11} style={{ pointerEvents: "none" }}>
         <div className="node-label gateway">
           <b>Yard totem</b>
           <span>{command.color}{command.alertActive ? " · alert" : " · clear"}</span>
@@ -486,7 +518,8 @@ export default function CrystalLattice({
   pingAt: number | null;
   resetView?: number;
 }) {
-  const visible = layer === "all" ? nodes : nodes.filter((node) => nodeLayer(node) === layer);
+  const placed = useMemo(() => brickCourses(nodes), [nodes]);
+  const visible = layer === "all" ? placed : placed.filter((node) => nodeLayer(node) === layer);
   const focus = visible.find((node) => node.id === selected) ?? null;
 
   return (
@@ -518,10 +551,10 @@ export default function CrystalLattice({
         </mesh>
         <gridHelper args={[9.4, 9, "#c9b694", "#ded0b8"]} position={[0, 0.005, 0]} />
         <FloorLabels zones={zones} />
-        <LayerTrellis nodes={nodes} />
+        <LayerTrellis nodes={placed} />
         <HeapShell />
         <YardTotem command={totem} />
-        <LatticeBonds nodes={nodes} layer={layer} />
+        <LatticeBonds nodes={placed} layer={layer} />
         {visible.map((node) => (
           <LatticeNode
             key={node.id}

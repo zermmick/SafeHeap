@@ -209,12 +209,10 @@ export default function YardView({
           <p className="eyebrow">
             {batch.yard} · {mode === "copra" ? "Copra mode" : "Coco peat mode"}
           </p>
-          <h1>
-            {nodes.length} configured positions in one {gridDims} crystal lattice.
-          </h1>
+          <h1>See which part of the heap is drying too slowly.</h1>
           <p className="lede">
-            Orbit the planned heap and inspect each configured slot. The 3D preview highlights reported readings that
-            cross prototype thresholds; physical yard alerts are not connected.
+            {nodes.length} planned slots in a {gridDims} grid, at three depths (12, 35 and 75 cm). Each slot shows its
+            last reported reading. No physical sphere is connected yet, so the values here are sample data.
           </p>
         </div>
         <div className="head-meta">
@@ -224,10 +222,8 @@ export default function YardView({
       </div>
 
       <div className={`banner ${tone}`} role="status">
-        <div className="banner-icon" aria-hidden="true">
-          {tone === "red" ? "!" : tone === "watch" ? "◐" : "✓"}
-        </div>
-        <div>
+        <span className="banner-mark" aria-hidden="true" />
+        <div className="banner-text">
           <strong>{bannerTitle}</strong>
           <span>{bannerBody}</span>
         </div>
@@ -246,7 +242,7 @@ export default function YardView({
         <section className="panel zone-panel" aria-label="3D crystal lattice">
           <div className="panel-head">
             <div>
-              <h2>Crystal lattice</h2>
+              <h2>Yard lattice</h2>
               <p>
                 Planned host {mesh.hostId} · {(mesh.pitchM * 100).toFixed(0)} cm pitch · {gridDims} grid · tap a
                 sphere to inspect
@@ -290,21 +286,12 @@ export default function YardView({
               pingAt={null}
             />
             <span className="canvas-hint">
-              {activeNode ? "Drag to look around · tap this sphere again, ✕ or Esc to go back" : "Drag to orbit · tap a sphere to zoom in"}
+              {activeNode ? "Drag to look around · tap the sphere again or press Esc to go back" : "Drag to orbit · tap a sphere to zoom in"}
             </span>
-            <span className={`canvas-alert totem ${totem.color.toLowerCase()}`}>
-              <i className="status-dot" style={{ background: totem.color }} />
-              {`Totem preview · ${totem.color.toLowerCase()}`}
-              {totem.alertActive ? ` · ${totem.activeAlertNodes.length} alerting` : " · clear"}
-            </span>
-
             {activeNode && (
               <div className={`inspect-hud ${STATE_TONE[activeState]}`} role="dialog" aria-label={`Inspecting sphere ${activeNode.id}`}>
                 <div className="inspect-head">
                   <span className="inspect-id">{activeNode.id}</span>
-                  <button className="inspect-close" onClick={() => onSelect("")} aria-label="Back to full yard">
-                    ✕
-                  </button>
                 </div>
                 <span className={`node-state-chip ${activeState}`}>{nodeWord(activeNode)}</span>
                 <dl>
@@ -449,9 +436,6 @@ export default function YardView({
                 <h2>Reported edge risk index</h2>
                 <p>From sphere telemetry · not validated</p>
               </div>
-              <span className={`pill ${risk == null ? "unknown" : risk >= 65 ? "red" : risk >= 35 ? "amber" : "green"}`}>
-                {risk == null ? "No data" : risk >= 65 ? "High" : risk >= 35 ? "Elevated" : "Low"}
-              </span>
             </div>
             <RiskGauge value={risk} />
             <p className="risk-copy">

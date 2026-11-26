@@ -42,7 +42,7 @@ export default function Certificate({ batch, zones, nodes, mode, risk, onClose }
               </svg>
               <div>
                 <strong>SafeHeap</strong>
-                <span>Biomass intelligence</span>
+                <span>Copra and coco peat</span>
               </div>
             </div>
             <div className="cert-type">

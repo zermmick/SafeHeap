@@ -246,7 +246,7 @@ export default function App() {
             </svg>
             <span>
               <strong>SafeHeap</strong>
-              <small>biomass intelligence</small>
+              <small>Copra and coco peat</small>
             </span>
           </button>
 

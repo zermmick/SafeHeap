@@ -159,7 +159,6 @@ export default function WorkerView({
                 ? "No calibrated moisture reading for this ball"
                 : "No reported prototype alert"}
           </strong>
-          <span className="worker-tag">Dashboard preview · {totem.color}</span>
         </div>
       </div>
 
