@@ -478,7 +478,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
       <div className="section-head">
         <div>
           <p className="eyebrow">Simulation panel · {mode === "copra" ? "copra" : "coco peat"} profile</p>
-          <h1>Rehearse the yard before the heap is real.</h1>
+          <h1>Test a heap layout without building it.</h1>
           <p className="lede">
             A working yard monitor for the demo round: a lattice you can resize, a clock you can run at speed and a
             totem that reacts to the model. Nothing here changes the live batch, the stored readings or the yard totem.
@@ -581,7 +581,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               />
               <span className="canvas-hint">
                 {active
-                  ? "Drag to look around · tap this sphere again, ✕ or Esc to go back"
+                  ? "Drag to look around · tap the sphere again or press Esc to go back"
                   : "Drag to orbit · tap a sphere to zoom in"}
               </span>
               <span className={`canvas-alert totem ${totem.color.toLowerCase()}`}>
@@ -595,7 +595,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                   <div className="inspect-head">
                     <span className="inspect-id">{active.id}</span>
                     <button className="inspect-close" onClick={() => setSelected("")} aria-label="Back to yard">
-                      ✕
+                      Close
                     </button>
                   </div>
                   <span className={`node-state-chip ${activeTone}`}>

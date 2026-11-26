@@ -30,7 +30,7 @@ export default function MethodView({ mode }: { mode: Mode }) {
       <section className="method-hero">
         <div>
           <p className="eyebrow">The method · {mode === "copra" ? "copra" : "coco peat"} profile</p>
-          <h1>The safety loop stays in the yard.</h1>
+          <h1>Built to alert in the yard, not in a browser tab.</h1>
           <p className="lede">
             SafeHeap is designed for local alerts when the internet is down. The current software prototype is cloud-connected; the physical sphere and hub are not yet integrated.
           </p>
@@ -69,7 +69,6 @@ export default function MethodView({ mode }: { mode: Mode }) {
             <h2>Cloud is running; hardware is next</h2>
             <p>The Render API and Atlas are connected. The hub-to-cloud telemetry path still needs firmware and integration.</p>
           </div>
-          <span className="pill amber">Hardware pending</span>
         </div>
         <div className="arch-row">
           {ARCH.map((a, i) => (
