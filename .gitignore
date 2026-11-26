@@ -9,3 +9,10 @@ web/dev.log
 SafeHeap.zip
 CP210x_Universal_Windows_Driver/
 .freebuff/
+
+# Local dev noise
+server/api.log
+server/ingest-test.log
+web/vite.log
+screenshots/
+safeheap-project-brief-v2-post-research-hand-off-ready.docx
