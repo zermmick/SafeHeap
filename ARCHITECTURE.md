@@ -236,7 +236,7 @@ The existing four-second poll is acceptable for the first vertical slice. Add se
 
 Retain working routes where possible and add the missing workflow:
 
-Implemented today: `POST /api/gateway/heartbeat`, authenticated with the enrolled per-hub credential rather than a path ID, and `GET /api/customer/gateways`, which returns the caller's tenant only with `online` derived on read. The `/api/gateways/{id}/…` family below is still proposed.
+Implemented today: `POST /api/gateway/heartbeat`, authenticated with the enrolled per-hub credential rather than a path ID, and `GET /api/customer/gateways`, which returns the caller's tenant only with `online` derived on read. The `/api/gateways/{id}/…` family below is still proposed. The hub-facing subset, with request bodies and firmware rules, is written out in `docs/hub-http-contract.md`.
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -250,6 +250,7 @@ Implemented today: `POST /api/gateway/heartbeat`, authenticated with the enrolle
 | POST | /api/ingest | Authenticated hub uploads; idempotent |
 | POST | /api/gateway/heartbeat | Implemented: hub last seen, firmware and reported queue depth; last sync and command polling are still proposed |
 | GET | /api/customer/gateways | Implemented: tenant-scoped hub list with derived online state |
+| POST | /api/customer/batches/{id}/spheres/{hardwareId}/deploy | Implemented: an operator records a sphere as installed; drives the deployed count |
 | GET | /api/gateways/{id}/config | Current assignments and versioned configuration |
 | GET | /api/gateways/{id}/commands | Poll queued commands |
 | POST | /api/gateways/{id}/commands/{commandId}/ack | Record command result |

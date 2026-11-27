@@ -345,6 +345,20 @@ export async function collectCustomerSphere(
   return parse(response);
 }
 
+export async function deployCustomerSphere(
+  batchId: string,
+  hardwareId: string,
+  customerId: string,
+): Promise<CustomerSphereMutation> {
+  const response = await fetch(
+    apiUrl(
+      `/api/customer/batches/${encodeURIComponent(batchId)}/spheres/${encodeURIComponent(hardwareId)}/deploy`,
+    ),
+    { method: "POST", credentials: "include", headers: customerHeaders(customerId, true) },
+  );
+  return parse(response);
+}
+
 export async function listCustomerGateways(customerId: string): Promise<CustomerGatewayList> {
   const response = await fetch(apiUrl("/api/customer/gateways"), {
     credentials: "include",

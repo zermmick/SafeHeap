@@ -151,6 +151,7 @@ export interface CustomerSphereRecord {
   hardwareId: string;
   label: string | null;
   registeredAtMs: number;
+  deployedAtMs: number | null;
   lastReportingAtMs: number | null;
   collectedAtMs: number | null;
   collectionSource: string | null;
@@ -159,10 +160,10 @@ export interface CustomerSphereRecord {
 export interface CustomerBatchCounts {
   planned: number;
   registered: number;
-  deployed: number | null;
+  deployed: number;
   reporting: number;
   collected: number;
-  stillToRecover: number | null;
+  stillToRecover: number;
 }
 
 export interface Point {
