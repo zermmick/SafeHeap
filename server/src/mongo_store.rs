@@ -653,13 +653,7 @@ impl MongoStore {
         if let Some(firmware_version) = firmware_version {
             update.insert("firmwareVersion", firmware_version);
         }
-        update.insert(
-            "queueDepth",
-            match queue_depth {
-                Some(depth) => Bson::Int64(i64::from(depth)),
-                None => Bson::Null,
-            },
-        );
+        update.insert("queueDepth", queue_depth.map(i64::from));
         let result = self
             .customer_gateways
             .update_one(filter, doc! { "$set": update })

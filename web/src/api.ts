@@ -103,12 +103,8 @@ export interface CustomerSphereMutation {
 }
 
 export interface CustomerGateway {
-  id: string;
-  tenantId: string;
   hubId: string;
   status: "active" | "revoked";
-  createdAtMs: number;
-  revokedAtMs: number | null;
   lastSeenAtMs: number | null;
   firmwareVersion: string | null;
   queueDepth: number | null;

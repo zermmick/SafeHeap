@@ -2943,25 +2943,20 @@ struct GatewayHeartbeatRequest {
 }
 
 fn gateway_is_online(last_seen_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -> bool {
-    let window_ms = i64::try_from(window_secs)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(1000);
+    // The window is validated to 1..=86400 seconds, so this cannot overflow.
+    let window_ms = window_secs as i64 * 1000;
     last_seen_at_ms.is_some_and(|seen| now_ms.saturating_sub(seen) <= window_ms)
 }
 
 fn gateway_status_view(gateway: &CustomerGatewayRecord, now_ms: i64, window_secs: u64) -> Value {
-    let mut value = customer_gateway_view(gateway);
-    if let Some(map) = value.as_object_mut() {
-        map.insert(
-            "online".to_string(),
-            json!(gateway_is_online(
-                gateway.last_seen_at_ms,
-                now_ms,
-                window_secs
-            )),
-        );
-    }
-    value
+    json!({
+        "hubId": gateway.hub_id,
+        "status": gateway.status.as_str(),
+        "lastSeenAtMs": gateway.last_seen_at_ms,
+        "firmwareVersion": gateway.firmware_version,
+        "queueDepth": gateway.queue_depth,
+        "online": gateway_is_online(gateway.last_seen_at_ms, now_ms, window_secs),
+    })
 }
 
 async fn gateway_heartbeat(
@@ -4234,6 +4229,10 @@ mod tests {
             route_status(&no_session, Method::GET, "/api/customer/batches").await,
             StatusCode::UNAUTHORIZED
         );
+        assert_eq!(
+            route_status(&no_session, Method::GET, "/api/customer/gateways").await,
+            StatusCode::UNAUTHORIZED
+        );
 
         let (state, session, csrf, _, _) = provisioned_test_identity(&[]).await;
         let app = Router::new().nest("/api", api_router(state));
@@ -4248,6 +4247,18 @@ mod tests {
             .status(),
             StatusCode::FORBIDDEN,
             "authenticated identities without membership must be denied"
+        );
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/gateways",
+                auth_headers(&session, &csrf, "https://app.example.test"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+            "the hub list must require an active membership too"
         );
     }
 
@@ -5310,22 +5321,6 @@ mod tests {
         assert_eq!(gateways[0]["queueDepth"], 4);
         assert!(gateways[0].get("tokenHash").is_none());
         assert_eq!(body["onlineWindowSeconds"], 300);
-    }
-
-    #[tokio::test]
-    async fn customer_gateway_list_requires_a_session() {
-        let app = Router::new().nest(
-            "/api",
-            api_router(test_state(
-                false,
-                Some("gateway-secret"),
-                Some("admin-secret"),
-            )),
-        );
-        assert_eq!(
-            route_status(&app, Method::GET, "/api/customer/gateways").await,
-            StatusCode::UNAUTHORIZED
-        );
     }
 
     #[tokio::test]

@@ -591,7 +591,7 @@ export default function CustomerSetupPage() {
             </thead>
             <tbody>
               {gateways.map((gateway) => (
-                <tr key={gateway.id}>
+                <tr key={gateway.hubId}>
                   <td>
                     <b>{gateway.hubId}</b>
                   </td>
