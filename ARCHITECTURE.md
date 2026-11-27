@@ -23,7 +23,7 @@ Important limits in the current code:
 - The API defines 27 positions. The hand-off brief and some README/deployment text say 30. This must be resolved before registering a physical fleet; the target model should support a configurable position count.
 - The repository currently contains no sphere or hub firmware, despite a hand-off document referring to a reference firmware file.
 - OIDC login, opaque app sessions, a customer sign-in/setup page, operator-provisioned memberships, and per-request tenant authorization are implemented. Memberships are resolved by OIDC issuer plus subject; users with multiple active memberships must select a customer, and the server validates that selection. There is no public signup or role-specific permission model. `SAFEHEAP_INGEST_TOKEN` is required in production but authorizes only the fixed demo batch; customer hubs use operator-enrolled, SHA-256-hashed per-hub credentials in `x-safeheap-gateway-token`, with an explicit opt-in shared-token migration fallback.
-- Telemetry supports temperature, humidity, raw pad values, moisture estimates, battery, RSSI, firmware, calibration ID, timestamp, and edge risk index. It does not yet have a complete gateway heartbeat, water-activity, quality-flags, boot-ID, or calculation-version contract.
+- Telemetry supports temperature, humidity, raw pad values, moisture estimates, battery, RSSI, firmware, calibration ID, timestamp, and edge risk index. Hub heartbeat exists as `POST /api/gateway/heartbeat`: it records last seen and firmware version and derives online state from a configurable window, but reports no store-and-forward queue depth. The water-activity, quality-flags, boot-ID, and calculation-version contract is still incomplete.
 - The server currently derives a risk level from moisture thresholds. The brief also describes local decision-making on hardware. The target below makes the hub the authoritative local alarm decision-maker.
 - The rendered brick stagger in CrystalLattice.tsx is visual only. Physical coordinates returned by the API still describe the configured grid.
 - The exporter and certificate are previews. The drying curve is illustrative, and no validated time-to-microbial-danger estimate exists.
@@ -236,6 +236,8 @@ The existing four-second poll is acceptable for the first vertical slice. Add se
 
 Retain working routes where possible and add the missing workflow:
 
+Implemented today: `POST /api/gateway/heartbeat`, authenticated with the enrolled per-hub credential rather than a path ID, and `GET /api/customer/gateways`, which returns the caller's tenant only with `online` derived on read. The `/api/gateways/{id}/…` family below is still proposed.
+
 | Method | Route | Purpose |
 |---|---|---|
 | GET | /api/health | Service and Atlas status |
@@ -246,7 +248,8 @@ Retain working routes where possible and add the missing workflow:
 | POST | /api/admin/gateways | Operator-enroll a tenant-owned hub; return one-time credential |
 | POST | /api/admin/gateways/revoke | Operator-revoke an active hub credential |
 | POST | /api/ingest | Authenticated hub uploads; idempotent |
-| POST | /api/gateways/{id}/heartbeat | Hub health, local queue, last sync |
+| POST | /api/gateway/heartbeat | Implemented: hub last seen and firmware; local queue and last sync are still proposed |
+| GET | /api/customer/gateways | Implemented: tenant-scoped hub list with derived online state |
 | GET | /api/gateways/{id}/config | Current assignments and versioned configuration |
 | GET | /api/gateways/{id}/commands | Poll queued commands |
 | POST | /api/gateways/{id}/commands/{commandId}/ack | Record command result |

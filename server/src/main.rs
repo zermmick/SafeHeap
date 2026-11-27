@@ -98,6 +98,7 @@ struct RuntimeConfig {
     oidc_scopes: Vec<String>,
     allowed_origins: Vec<String>,
     session_ttl_secs: u64,
+    gateway_online_window_secs: u64,
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -223,6 +224,13 @@ impl RuntimeConfig {
             std::env::var("SAFEHEAP_SESSION_TTL_SECS").ok().as_deref(),
             86_400,
         )?;
+        let gateway_online_window_secs = parse_u64(
+            "SAFEHEAP_GATEWAY_ONLINE_WINDOW_SECS",
+            std::env::var("SAFEHEAP_GATEWAY_ONLINE_WINDOW_SECS")
+                .ok()
+                .as_deref(),
+            300,
+        )?;
         let mongodb_uri = env_non_empty("MONGODB_URI");
         let auth_store_mode = parse_auth_store_mode(
             env_non_empty("SAFEHEAP_AUTH_STORE").as_deref(),
@@ -263,6 +271,7 @@ impl RuntimeConfig {
             oidc_scopes: parse_scopes(std::env::var("SAFEHEAP_OIDC_SCOPES").ok().as_deref()),
             allowed_origins,
             session_ttl_secs,
+            gateway_online_window_secs,
         };
         config.validate()?;
         Ok(config)
@@ -271,6 +280,11 @@ impl RuntimeConfig {
     fn validate(&self) -> Result<(), String> {
         if self.session_ttl_secs == 0 || self.session_ttl_secs > 604_800 {
             return Err("SAFEHEAP_SESSION_TTL_SECS must be between 1 and 604800".to_string());
+        }
+        if self.gateway_online_window_secs == 0 || self.gateway_online_window_secs > 86_400 {
+            return Err(
+                "SAFEHEAP_GATEWAY_ONLINE_WINDOW_SECS must be between 1 and 86400".to_string(),
+            );
         }
         for origin in &self.allowed_origins {
             if normalized_origin(origin).as_deref() != Some(origin.as_str()) {
@@ -769,6 +783,56 @@ impl CustomerStore {
         }
     }
 
+    async fn customer_gateways(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<CustomerGatewayRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_gateways_for_tenant(tenant_id)
+                .await
+                .map_err(|_| Self::mongo_error("gateway list")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .gateways
+                    .values()
+                    .filter(|gateway| gateway.tenant_id == *tenant_id)
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
+    async fn record_customer_heartbeat(
+        &self,
+        tenant_id: &TenantId,
+        hub_id: &str,
+        last_seen_at_ms: i64,
+        firmware_version: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .record_customer_heartbeat(tenant_id, hub_id, last_seen_at_ms, firmware_version)
+                .await
+                .map_err(|_| Self::mongo_error("gateway heartbeat")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let Some(gateway) = data.gateways.get_mut(hub_id) else {
+                    return Ok(false);
+                };
+                if gateway.tenant_id != *tenant_id || gateway.status != GatewayStatus::Active {
+                    return Ok(false);
+                }
+                gateway.last_seen_at_ms = Some(last_seen_at_ms);
+                if let Some(version) = firmware_version {
+                    gateway.firmware_version = Some(version.to_string());
+                }
+                Ok(true)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn store_customer_reading(
         &self,
@@ -870,6 +934,7 @@ struct AppState {
     demo_mutations_enabled: bool,
     allowed_origins: Vec<String>,
     session_ttl_secs: u64,
+    gateway_online_window_secs: u64,
     oidc: Option<OidcRuntime>,
     auth_store: AuthStore,
 }
@@ -894,6 +959,7 @@ impl AppState {
             oidc_scopes,
             allowed_origins,
             session_ttl_secs,
+            gateway_online_window_secs,
         } = config;
         let oidc = match (oidc_issuer, oidc_client_id, oidc_redirect_uri) {
             (Some(issuer), Some(client_id), Some(redirect_uri)) => Some(
@@ -980,6 +1046,7 @@ impl AppState {
             demo_mutations_enabled,
             allowed_origins,
             session_ttl_secs,
+            gateway_online_window_secs,
             oidc,
             auth_store,
         })
@@ -2743,6 +2810,8 @@ async fn enroll_customer_gateway(
         status: GatewayStatus::Active,
         created_at_ms: heap::now_ms(),
         revoked_at_ms: None,
+        last_seen_at_ms: None,
+        firmware_version: None,
     };
     state
         .customer_store()
@@ -2852,6 +2921,94 @@ fn customer_id(value: &str, max: usize) -> Option<String> {
 
 fn customer_batch_id(value: &str) -> Option<String> {
     customer_id(value, 64).filter(|id| id != BATCH_ID)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GatewayHeartbeatRequest {
+    hub_id: String,
+    #[serde(default)]
+    firmware_version: Option<String>,
+}
+
+fn gateway_is_online(last_seen_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -> bool {
+    let window_ms = i64::try_from(window_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    last_seen_at_ms.is_some_and(|seen| now_ms.saturating_sub(seen) <= window_ms)
+}
+
+fn gateway_status_view(gateway: &CustomerGatewayRecord, now_ms: i64, window_secs: u64) -> Value {
+    let mut value = customer_gateway_view(gateway);
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "online".to_string(),
+            json!(gateway_is_online(
+                gateway.last_seen_at_ms,
+                now_ms,
+                window_secs
+            )),
+        );
+    }
+    value
+}
+
+async fn gateway_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GatewayHeartbeatRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let hub_id = customer_text(&body.hub_id, 128)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "hubId must be a stable simple ID"))?;
+    let firmware_version = match body.firmware_version.as_deref() {
+        Some(version) => Some(customer_text(version, 64).ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "firmwareVersion must be at most 64 characters",
+            )
+        })?),
+        None => None,
+    };
+    let gateway = authorize_customer_gateway(&state, &headers, &hub_id).await?;
+    let seen_at_ms = heap::now_ms();
+    let updated = state
+        .customer_store()
+        .record_customer_heartbeat(
+            &gateway.tenant_id,
+            &gateway.hub_id,
+            seen_at_ms,
+            firmware_version.as_deref(),
+        )
+        .await?;
+    if !updated {
+        return Err(error(StatusCode::CONFLICT, "gateway is not active"));
+    }
+    Ok(Json(json!({
+        "hubId": gateway.hub_id,
+        "accepted": true,
+        "serverTimeMs": seen_at_ms,
+    })))
+}
+
+async fn list_customer_gateways(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    let mut gateways = state
+        .customer_store()
+        .customer_gateways(context.tenant_id())
+        .await?;
+    gateways.sort_by(|left, right| left.hub_id.cmp(&right.hub_id));
+    let now_ms = heap::now_ms();
+    let window_secs = state.gateway_online_window_secs;
+    Ok(Json(json!({
+        "gateways": gateways
+            .iter()
+            .map(|gateway| gateway_status_view(gateway, now_ms, window_secs))
+            .collect::<Vec<_>>(),
+        "onlineWindowSeconds": window_secs,
+    })))
 }
 
 fn api_customer_record<T: Serialize>(record: &T) -> Value {
@@ -3452,6 +3609,7 @@ mod tests {
             oidc_scopes: vec!["email".to_string(), "profile".to_string()],
             allowed_origins: Vec::new(),
             session_ttl_secs: 86_400,
+            gateway_online_window_secs: 300,
         }
     }
 
@@ -3478,6 +3636,7 @@ mod tests {
             demo_mutations_enabled,
             allowed_origins: Vec::new(),
             session_ttl_secs: 86_400,
+            gateway_online_window_secs: 300,
             oidc: None,
             auth_store: AuthStore::Memory(MemoryAuthStore::default()),
         }
@@ -3936,6 +4095,7 @@ mod tests {
             oidc_scopes: vec!["email".to_string(), "profile".to_string()],
             allowed_origins: Vec::new(),
             session_ttl_secs: 86_400,
+            gateway_online_window_secs: 300,
         };
         assert!(local.validate().is_ok());
 
@@ -4776,6 +4936,7 @@ mod tests {
             oidc_scopes: vec!["email".to_string(), "profile".to_string()],
             allowed_origins: Vec::new(),
             session_ttl_secs: 86_400,
+            gateway_online_window_secs: 300,
         }
     }
 
@@ -4930,6 +5091,8 @@ mod tests {
             status: GatewayStatus::Active,
             created_at_ms: heap::now_ms(),
             revoked_at_ms: None,
+            last_seen_at_ms: None,
+            firmware_version: None,
         };
         state
             .customer_store()
@@ -4937,6 +5100,189 @@ mod tests {
             .await
             .unwrap();
         (state, credential)
+    }
+
+    #[test]
+    fn gateway_online_window_boundary_is_inclusive() {
+        let now = 1_000_000i64;
+        assert!(gateway_is_online(Some(now - 300_000), now, 300));
+        assert!(!gateway_is_online(Some(now - 300_001), now, 300));
+        assert!(!gateway_is_online(None, now, 300));
+        assert!(
+            gateway_is_online(Some(now + 5_000), now, 300),
+            "clock skew into the future must not read as offline"
+        );
+    }
+
+    #[test]
+    fn gateway_records_without_heartbeat_fields_still_load() {
+        let record: CustomerGatewayRecord = serde_json::from_value(json!({
+            "_id": "HUB-OLD",
+            "tenantId": "customer-a",
+            "hubId": "HUB-OLD",
+            "tokenHash": "stored-hash",
+            "status": "active",
+            "createdAtMs": 1_700_000_000_000i64
+        }))
+        .unwrap();
+        assert!(record.last_seen_at_ms.is_none());
+        assert!(record.firmware_version.is_none());
+        assert!(!gateway_is_online(
+            record.last_seen_at_ms,
+            heap::now_ms(),
+            300
+        ));
+    }
+
+    #[tokio::test]
+    async fn gateway_heartbeat_records_last_seen_without_leaking_secrets() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "FIXTURE-HUB-01", "firmwareVersion": "1.4.2" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["hubId"], "FIXTURE-HUB-01");
+        assert_eq!(body["accepted"], true);
+        assert!(body["serverTimeMs"].as_i64().is_some());
+        assert!(body.get("tokenHash").is_none());
+        assert!(body.get("credential").is_none());
+
+        let stored = state
+            .customer_store()
+            .customer_gateway_by_hub("FIXTURE-HUB-01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.last_seen_at_ms.is_some());
+        assert_eq!(stored.firmware_version.as_deref(), Some("1.4.2"));
+    }
+
+    #[tokio::test]
+    async fn gateway_heartbeat_requires_credential_matching_hub_and_active_status() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            HeaderMap::new(),
+            json!({ "hubId": "FIXTURE-HUB-01" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "FIXTURE-HUB-02" }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "a credential must not heartbeat for another hub"
+        );
+
+        state
+            .customer_store()
+            .revoke_customer_gateway(
+                &TenantId::parse("customer-a").unwrap(),
+                "FIXTURE-HUB-01",
+                heap::now_ms(),
+            )
+            .await
+            .unwrap();
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "FIXTURE-HUB-01" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let stored = state
+            .customer_store()
+            .customer_gateway_by_hub("FIXTURE-HUB-01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, GatewayStatus::Revoked);
+        assert!(
+            stored.last_seen_at_ms.is_none(),
+            "a rejected heartbeat must not reactivate or update a revoked gateway"
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_gateway_list_is_tenant_scoped() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        for (tenant, hub) in [("customer-a", "HUB-A"), ("customer-b", "HUB-B")] {
+            let tenant_id = TenantId::parse(tenant).unwrap();
+            let gateway = CustomerGatewayRecord {
+                id: hub.to_string(),
+                tenant_id: tenant_id.clone(),
+                hub_id: hub.to_string(),
+                token_hash: hash_token(hub),
+                status: GatewayStatus::Active,
+                created_at_ms: heap::now_ms(),
+                revoked_at_ms: None,
+                last_seen_at_ms: Some(heap::now_ms()),
+                firmware_version: Some("1.0.0".to_string()),
+            };
+            state
+                .customer_store()
+                .enroll_customer_gateway(&tenant_id, &gateway)
+                .await
+                .unwrap();
+        }
+        let app = Router::new().nest("/api", api_router(state));
+        let response = auth_request(
+            &app,
+            Method::GET,
+            "/api/customer/gateways",
+            auth_headers(&session, &csrf, "https://app.example.test"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let gateways = body["gateways"].as_array().unwrap();
+        assert_eq!(gateways.len(), 1, "only the caller's tenant is listed");
+        assert_eq!(gateways[0]["hubId"], "HUB-A");
+        assert_eq!(gateways[0]["online"], true);
+        assert_eq!(gateways[0]["firmwareVersion"], "1.0.0");
+        assert!(gateways[0].get("tokenHash").is_none());
+        assert_eq!(body["onlineWindowSeconds"], 300);
+    }
+
+    #[tokio::test]
+    async fn customer_gateway_list_requires_a_session() {
+        let app = Router::new().nest(
+            "/api",
+            api_router(test_state(
+                false,
+                Some("gateway-secret"),
+                Some("admin-secret"),
+            )),
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/customer/gateways").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -5347,6 +5693,8 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/batches/{id}", get(get_batch))
         .route("/ingest", post(ingest))
+        .route("/gateway/heartbeat", post(gateway_heartbeat))
+        .route("/customer/gateways", get(list_customer_gateways))
         .route(
             "/customer/batches",
             get(list_customer_batches).post(create_customer_batch),

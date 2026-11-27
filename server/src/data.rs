@@ -296,6 +296,10 @@ pub struct CustomerGatewayRecord {
     pub created_at_ms: i64,
     #[serde(default)]
     pub revoked_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_seen_at_ms: Option<i64>,
+    #[serde(default)]
+    pub firmware_version: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -678,6 +682,8 @@ mod tests {
             status: GatewayStatus::Active,
             created_at_ms: 3,
             revoked_at_ms: None,
+            last_seen_at_ms: None,
+            firmware_version: None,
         };
         let value = serde_json::to_value(&gateway).unwrap();
         assert_eq!(value["tenantId"], serde_json::json!("TENANT-1"));
