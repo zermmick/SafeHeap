@@ -5042,6 +5042,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mongo_gateway_heartbeat_and_deploy_round_trip() {
+        let Some(uri) = dedicated_test_mongo_uri() else {
+            return;
+        };
+        let database = format!(
+            "safeheap_gateway_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let state = AppState::new(mongo_test_config(&uri, &database))
+            .await
+            .expect("dedicated MongoDB test storage must be reachable");
+        let store = state.customer_store();
+        let tenant = TenantId::parse("customer-a").unwrap();
+        let other = TenantId::parse("customer-b").unwrap();
+
+        let credential = random_token();
+        store
+            .enroll_customer_gateway(
+                &tenant,
+                &CustomerGatewayRecord {
+                    id: "HUB-MONGO".to_string(),
+                    tenant_id: tenant.clone(),
+                    hub_id: "HUB-MONGO".to_string(),
+                    token_hash: hash_token(&credential),
+                    status: GatewayStatus::Active,
+                    created_at_ms: heap::now_ms(),
+                    revoked_at_ms: None,
+                    last_seen_at_ms: None,
+                    firmware_version: None,
+                    queue_depth: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !store
+                .record_customer_heartbeat(&other, "HUB-MONGO", 1, None, None)
+                .await
+                .unwrap(),
+            "a heartbeat must not update another tenant's hub"
+        );
+        assert!(
+            store
+                .record_customer_heartbeat(
+                    &tenant,
+                    "HUB-MONGO",
+                    1_790_000_000_000,
+                    Some("1.4.2"),
+                    Some(12)
+                )
+                .await
+                .unwrap()
+        );
+        let listed = store.customer_gateways(&tenant).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_seen_at_ms, Some(1_790_000_000_000));
+        assert_eq!(listed[0].firmware_version.as_deref(), Some("1.4.2"));
+        assert_eq!(listed[0].queue_depth, Some(12));
+        assert!(store.customer_gateways(&other).await.unwrap().is_empty());
+
+        store
+            .record_customer_heartbeat(&tenant, "HUB-MONGO", 1_790_000_001_000, None, None)
+            .await
+            .unwrap();
+        let listed = store.customer_gateways(&tenant).await.unwrap();
+        assert_eq!(listed[0].queue_depth, None, "an omitted depth clears");
+        assert_eq!(
+            listed[0].firmware_version.as_deref(),
+            Some("1.4.2"),
+            "an omitted firmware version does not clear"
+        );
+
+        store
+            .create_customer_batch(
+                &tenant,
+                &stored_customer_batch("HEAP-M", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant,
+                &stored_customer_sphere("HEAP-M", "SPH-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .deploy_customer_sphere(&tenant, "HEAP-M:SPH-1", 1_790_000_002_000)
+                .await
+                .unwrap()
+        );
+        let spheres = store.customer_spheres(&tenant, "HEAP-M").await.unwrap();
+        assert_eq!(spheres[0].deployed_at_ms, Some(1_790_000_002_000));
+        assert!(
+            !store
+                .deploy_customer_sphere(&other, "HEAP-M:SPH-1", 1)
+                .await
+                .unwrap(),
+            "another tenant must not record a deployment"
+        );
+    }
+
+    #[tokio::test]
     async fn mongo_auth_storage_persists_sessions_and_state_across_app_states() {
         let Some(uri) = dedicated_test_mongo_uri() else {
             return;
