@@ -841,6 +841,32 @@ impl CustomerStore {
         }
     }
 
+    async fn deploy_customer_sphere(
+        &self,
+        tenant_id: &TenantId,
+        sphere_id: &str,
+        deployed_at_ms: i64,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .deploy_customer_sphere_for_tenant(tenant_id, sphere_id, deployed_at_ms)
+                .await
+                .map_err(|_| Self::mongo_error("sphere deployment")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let Some(sphere) = data
+                    .spheres
+                    .get_mut(sphere_id)
+                    .filter(|sphere| sphere.tenant_id.as_ref() == Some(tenant_id))
+                else {
+                    return Ok(false);
+                };
+                sphere.deployed_at_ms = Some(deployed_at_ms);
+                Ok(true)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn store_customer_reading(
         &self,
@@ -3181,6 +3207,7 @@ async fn register_customer_sphere(
         hardware_id,
         label,
         registered_at_ms: heap::now_ms(),
+        deployed_at_ms: None,
         last_reporting_at_ms: None,
         collected_at_ms: None,
         collection_source: None,
@@ -3242,6 +3269,53 @@ async fn collect_customer_sphere(
         .iter()
         .find(|sphere| sphere.id == sphere_id)
         .expect("collected sphere remains listed");
+    let counts = customer_counts(&batch, &spheres);
+    Ok(Json(
+        json!({ "sphere": api_customer_record(sphere), "counts": counts }),
+    ))
+}
+
+async fn deploy_customer_sphere(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((id, hardware_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "hardwareId must be a stable simple ID",
+        )
+    })?;
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch(context.tenant_id(), &id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
+    let sphere_id = format!("{id}:{hardware_id}");
+    let existing = store
+        .customer_spheres(context.tenant_id(), &id)
+        .await?
+        .into_iter()
+        .find(|sphere| sphere.id == sphere_id)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "sphere not registered"))?;
+    if existing.collected_at_ms.is_some() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "a recovered sphere cannot be recorded as deployed",
+        ));
+    }
+    store
+        .deploy_customer_sphere(context.tenant_id(), &sphere_id, heap::now_ms())
+        .await?;
+    let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    let sphere = spheres
+        .iter()
+        .find(|sphere| sphere.id == sphere_id)
+        .expect("deployed sphere remains listed");
     let counts = customer_counts(&batch, &spheres);
     Ok(Json(
         json!({ "sphere": api_customer_record(sphere), "counts": counts }),
@@ -3479,6 +3553,7 @@ mod tests {
                 hardware_id: "SPH-1".to_string(),
                 label: None,
                 registered_at_ms: 2,
+                deployed_at_ms: Some(2),
                 last_reporting_at_ms: Some(3),
                 collected_at_ms: None,
                 collection_source: None,
@@ -3490,6 +3565,7 @@ mod tests {
                 hardware_id: "SPH-2".to_string(),
                 label: None,
                 registered_at_ms: 4,
+                deployed_at_ms: Some(4),
                 last_reporting_at_ms: None,
                 collected_at_ms: Some(5),
                 collection_source: Some("QR".to_string()),
@@ -3500,8 +3576,8 @@ mod tests {
         assert_eq!(counts.registered, 2);
         assert_eq!(counts.reporting, 1);
         assert_eq!(counts.collected, 1);
-        assert_eq!(counts.deployed, None);
-        assert_eq!(counts.still_to_recover, None);
+        assert_eq!(counts.deployed, 2);
+        assert_eq!(counts.still_to_recover, 1);
     }
 
     fn customer_payload() -> BatchIngestRequest {
@@ -3583,6 +3659,7 @@ mod tests {
             hardware_id: "SPH-1".to_string(),
             label: None,
             registered_at_ms: 2,
+            deployed_at_ms: None,
             last_reporting_at_ms: None,
             collected_at_ms: None,
             collection_source: None,
@@ -3675,6 +3752,7 @@ mod tests {
             hardware_id: hardware_id.to_string(),
             label: None,
             registered_at_ms: heap::now_ms(),
+            deployed_at_ms: None,
             last_reporting_at_ms: None,
             collected_at_ms: None,
             collection_source: None,
@@ -5159,6 +5237,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recording_a_deployment_moves_the_deployed_and_recovery_counts() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let tenant = TenantId::parse("customer-a").unwrap();
+        let store = state.customer_store();
+        store
+            .create_customer_batch(
+                &tenant,
+                &stored_customer_batch("HEAP-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant,
+                &stored_customer_sphere("HEAP-1", "SPH-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state));
+        let headers = selected_tenant_headers(&session, &csrf, "customer-a");
+
+        let response = auth_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/HEAP-1/spheres/SPH-1/deploy",
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body["sphere"]["deployedAtMs"].as_i64().is_some());
+        assert_eq!(body["counts"]["deployed"], 1);
+        assert_eq!(body["counts"]["stillToRecover"], 1);
+
+        let response = auth_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/HEAP-1/spheres/SPH-404/deploy",
+            headers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_recovered_sphere_cannot_be_recorded_as_deployed() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let tenant = TenantId::parse("customer-a").unwrap();
+        let store = state.customer_store();
+        store
+            .create_customer_batch(
+                &tenant,
+                &stored_customer_batch("HEAP-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant,
+                &stored_customer_sphere("HEAP-1", "SPH-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .collect_customer_sphere(&tenant, "HEAP-1:SPH-1", heap::now_ms(), Some("QR"))
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state));
+
+        let response = auth_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/HEAP-1/spheres/SPH-1/deploy",
+            selected_tenant_headers(&session, &csrf, "customer-a"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn gateway_heartbeat_records_last_seen_without_leaking_secrets() {
         let (state, credential) =
             seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
@@ -5745,6 +5903,10 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/customer/batches/{id}/spheres/{hardwareId}/collect",
             post(collect_customer_sphere),
+        )
+        .route(
+            "/customer/batches/{id}/spheres/{hardwareId}/deploy",
+            post(deploy_customer_sphere),
         );
 
     if state.demo_mutations_enabled {

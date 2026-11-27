@@ -261,6 +261,8 @@ pub struct CustomerSphereRecord {
     pub hardware_id: String,
     pub label: Option<String>,
     pub registered_at_ms: i64,
+    #[serde(default)]
+    pub deployed_at_ms: Option<i64>,
     pub last_reporting_at_ms: Option<i64>,
     pub collected_at_ms: Option<i64>,
     pub collection_source: Option<String>,
@@ -309,10 +311,10 @@ pub struct CustomerGatewayRecord {
 pub struct CustomerBatchCounts {
     pub planned: u32,
     pub registered: usize,
-    pub deployed: Option<usize>,
+    pub deployed: usize,
     pub reporting: usize,
     pub collected: usize,
-    pub still_to_recover: Option<usize>,
+    pub still_to_recover: usize,
 }
 
 pub fn customer_counts(
@@ -323,16 +325,20 @@ pub fn customer_counts(
         .iter()
         .filter(|sphere| sphere.collected_at_ms.is_some())
         .count();
+    let deployed = spheres
+        .iter()
+        .filter(|sphere| sphere.deployed_at_ms.is_some())
+        .count();
     CustomerBatchCounts {
         planned: batch.planned_spheres,
         registered: spheres.len(),
-        deployed: None,
+        deployed,
         reporting: spheres
             .iter()
             .filter(|sphere| sphere.last_reporting_at_ms.is_some())
             .count(),
         collected,
-        still_to_recover: None,
+        still_to_recover: deployed.saturating_sub(collected),
     }
 }
 
@@ -669,6 +675,7 @@ mod tests {
             hardware_id: "SPH-1".to_string(),
             label: None,
             registered_at_ms: 2,
+            deployed_at_ms: None,
             last_reporting_at_ms: None,
             collected_at_ms: None,
             collection_source: None,

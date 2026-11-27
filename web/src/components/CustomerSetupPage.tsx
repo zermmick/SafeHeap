@@ -3,6 +3,7 @@ import {
   beginLogin,
   collectCustomerSphere,
   createCustomerBatch,
+  deployCustomerSphere,
   fetchCurrentUser,
   fetchCustomerBatch,
   listCustomerBatches,
@@ -252,6 +253,30 @@ export default function CustomerSetupPage() {
     }
   }
 
+  async function handleDeploy(sphereHardwareId: string) {
+    if (!tenantId || !selectedId) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await deployCustomerSphere(selectedId, sphereHardwareId, tenantId);
+      setDetail((current) =>
+        current
+          ? {
+              ...current,
+              spheres: current.spheres.map((sphere) =>
+                sphere.id === result.sphere.id ? result.sphere : sphere,
+              ),
+              counts: result.counts,
+            }
+          : current,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not record deployment");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCollect(sphereHardwareId: string) {
     if (!tenantId || !selectedId) return;
     setBusy(true);
@@ -475,10 +500,10 @@ export default function CustomerSetupPage() {
               <div className="sample-metrics">
                 <div><span>Planned</span><b>{detail.counts.planned}</b></div>
                 <div><span>Registered</span><b>{detail.counts.registered}</b></div>
-                <div><span>Deployed</span><b>{detail.counts.deployed ?? "Unavailable"}</b></div>
+                <div><span>Deployed</span><b>{detail.counts.deployed}</b></div>
                 <div><span>Reporting</span><b>{detail.counts.reporting}</b></div>
                 <div><span>Recovered</span><b>{detail.counts.collected}</b></div>
-                <div><span>Still to recover</span><b>{detail.counts.stillToRecover ?? "Unavailable"}</b></div>
+                <div><span>Still to recover</span><b>{detail.counts.stillToRecover}</b></div>
               </div>
 
               <h3 className="sample-subhead">Register a sphere</h3>
@@ -510,7 +535,7 @@ export default function CustomerSetupPage() {
               ) : (
                 <table className="sample-table">
                   <thead>
-                    <tr><th>Hardware ID</th><th>Last report</th><th>Recovery</th><th /></tr>
+                    <tr><th>Hardware ID</th><th>Deployment</th><th>Last report</th><th>Recovery</th><th /></tr>
                   </thead>
                   <tbody>
                     {detail.spheres.map((sphere) => (
@@ -519,6 +544,9 @@ export default function CustomerSetupPage() {
                           <b>{sphere.hardwareId}</b>
                           {sphere.label ? <div className="sample-empty">{sphere.label}</div> : null}
                         </td>
+                        <td>
+                          {sphere.deployedAtMs == null ? "Not deployed" : timeLabel(sphere.deployedAtMs)}
+                        </td>
                         <td>{timeLabel(sphere.lastReportingAtMs)}</td>
                         <td>
                           {sphere.collectedAtMs == null
@@ -526,13 +554,27 @@ export default function CustomerSetupPage() {
                             : `${sphere.collectionSource ?? "MANUAL"} · ${timeLabel(sphere.collectedAtMs)}`}
                         </td>
                         <td>
-                          <button
-                            className="btn btn-ghost"
-                            onClick={() => handleCollect(sphere.hardwareId)}
-                            disabled={busy || !canManage || sphere.collectedAtMs != null}
-                          >
-                            Record recovery
-                          </button>
+                          <div className="sample-actions">
+                            <button
+                              className="btn btn-ghost"
+                              onClick={() => handleDeploy(sphere.hardwareId)}
+                              disabled={
+                                busy ||
+                                !canManage ||
+                                sphere.deployedAtMs != null ||
+                                sphere.collectedAtMs != null
+                              }
+                            >
+                              Record deployment
+                            </button>
+                            <button
+                              className="btn btn-ghost"
+                              onClick={() => handleCollect(sphere.hardwareId)}
+                              disabled={busy || !canManage || sphere.collectedAtMs != null}
+                            >
+                              Record recovery
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}

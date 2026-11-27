@@ -553,6 +553,23 @@ impl MongoStore {
         Ok(result.matched_count == 1)
     }
 
+    pub async fn deploy_customer_sphere_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        sphere_id: &str,
+        deployed_at_ms: i64,
+    ) -> Result<bool, String> {
+        let result = self
+            .customer_spheres
+            .update_one(
+                tenant_sphere_id_filter(tenant_id, sphere_id),
+                doc! { "$set": { "deployedAtMs": deployed_at_ms } },
+            )
+            .await
+            .map_err(|_| "MongoDB deployment write failed".to_string())?;
+        Ok(result.matched_count == 1)
+    }
+
     pub async fn mark_customer_spheres_reporting_for_tenant(
         &self,
         tenant_id: &TenantId,
