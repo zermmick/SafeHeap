@@ -1,0 +1,87 @@
+name: Tests
+
+# The API's MongoDB cases skip themselves unless SAFEHEAP_TEST_MONGODB_URI is
+# set, so a plain local `cargo test` can be green without ever touching a
+# database. This job supplies a real mongod, which makes those cases run and
+# fail the build when they break.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Rust API
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mongo:
+        image: mongo:9
+        ports:
+          - 27017:27017
+    env:
+      # Must stay a non-Atlas URI, not on a mongodb.net host, and different from
+      # MONGODB_URI: the test helper asserts all three.
+      SAFEHEAP_TEST_MONGODB_URI: mongodb://127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@v4
+
+      # edition 2024 needs Rust 1.85 or newer; stable is well past that.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - name: Wait for MongoDB
+        run: |
+          set -u
+          for attempt in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/27017) 2>/dev/null; then
+              echo "MongoDB accepted a connection on attempt ${attempt}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::MongoDB did not accept a connection within 30s"
+          exit 1
+
+      - name: Check formatting
+        working-directory: server
+        run: cargo fmt --check
+
+      - name: Run tests
+        working-directory: server
+        run: cargo test --locked
+
+  web:
+    name: Web build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # `build` is `tsc --noEmit && vite build`, so this is a typecheck too.
+      - name: Typecheck and build
+        run: bun run build
