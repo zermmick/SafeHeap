@@ -810,10 +810,17 @@ impl CustomerStore {
         hub_id: &str,
         last_seen_at_ms: i64,
         firmware_version: Option<&str>,
+        queue_depth: Option<u32>,
     ) -> Result<bool, ApiError> {
         match self {
             Self::MongoDb(database) => database
-                .record_customer_heartbeat(tenant_id, hub_id, last_seen_at_ms, firmware_version)
+                .record_customer_heartbeat(
+                    tenant_id,
+                    hub_id,
+                    last_seen_at_ms,
+                    firmware_version,
+                    queue_depth,
+                )
                 .await
                 .map_err(|_| Self::mongo_error("gateway heartbeat")),
             Self::Memory(store) => {
@@ -828,6 +835,7 @@ impl CustomerStore {
                 if let Some(version) = firmware_version {
                     gateway.firmware_version = Some(version.to_string());
                 }
+                gateway.queue_depth = queue_depth;
                 Ok(true)
             }
         }
@@ -2812,6 +2820,7 @@ async fn enroll_customer_gateway(
         revoked_at_ms: None,
         last_seen_at_ms: None,
         firmware_version: None,
+        queue_depth: None,
     };
     state
         .customer_store()
@@ -2929,6 +2938,8 @@ struct GatewayHeartbeatRequest {
     hub_id: String,
     #[serde(default)]
     firmware_version: Option<String>,
+    #[serde(default)]
+    queue_depth: Option<u32>,
 }
 
 fn gateway_is_online(last_seen_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -> bool {
@@ -2978,6 +2989,7 @@ async fn gateway_heartbeat(
             &gateway.hub_id,
             seen_at_ms,
             firmware_version.as_deref(),
+            body.queue_depth,
         )
         .await?;
     if !updated {
@@ -5093,6 +5105,7 @@ mod tests {
             revoked_at_ms: None,
             last_seen_at_ms: None,
             firmware_version: None,
+            queue_depth: None,
         };
         state
             .customer_store()
@@ -5145,7 +5158,11 @@ mod tests {
             Method::POST,
             "/api/gateway/heartbeat",
             gateway_headers(&credential),
-            json!({ "hubId": "FIXTURE-HUB-01", "firmwareVersion": "1.4.2" }),
+            json!({
+                "hubId": "FIXTURE-HUB-01",
+                "firmwareVersion": "1.4.2",
+                "queueDepth": 12
+            }),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -5164,6 +5181,30 @@ mod tests {
             .unwrap();
         assert!(stored.last_seen_at_ms.is_some());
         assert_eq!(stored.firmware_version.as_deref(), Some("1.4.2"));
+        assert_eq!(stored.queue_depth, Some(12));
+
+        // A hub that stops reporting a queue must not keep showing the old depth.
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "FIXTURE-HUB-01" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = state
+            .customer_store()
+            .customer_gateway_by_hub("FIXTURE-HUB-01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.queue_depth, None);
+        assert_eq!(
+            stored.firmware_version.as_deref(),
+            Some("1.4.2"),
+            "omitting the firmware version must not erase the last one sent"
+        );
     }
 
     #[tokio::test]
@@ -5243,6 +5284,7 @@ mod tests {
                 revoked_at_ms: None,
                 last_seen_at_ms: Some(heap::now_ms()),
                 firmware_version: Some("1.0.0".to_string()),
+                queue_depth: Some(4),
             };
             state
                 .customer_store()
@@ -5265,6 +5307,7 @@ mod tests {
         assert_eq!(gateways[0]["hubId"], "HUB-A");
         assert_eq!(gateways[0]["online"], true);
         assert_eq!(gateways[0]["firmwareVersion"], "1.0.0");
+        assert_eq!(gateways[0]["queueDepth"], 4);
         assert!(gateways[0].get("tokenHash").is_none());
         assert_eq!(body["onlineWindowSeconds"], 300);
     }

@@ -644,6 +644,7 @@ impl MongoStore {
         hub_id: &str,
         last_seen_at_ms: i64,
         firmware_version: Option<&str>,
+        queue_depth: Option<u32>,
     ) -> Result<bool, String> {
         let mut filter = tenant_gateway_filter(tenant_id, hub_id);
         filter.insert("status", GatewayStatus::Active.as_str());
@@ -652,6 +653,13 @@ impl MongoStore {
         if let Some(firmware_version) = firmware_version {
             update.insert("firmwareVersion", firmware_version);
         }
+        update.insert(
+            "queueDepth",
+            match queue_depth {
+                Some(depth) => Bson::Int64(i64::from(depth)),
+                None => Bson::Null,
+            },
+        );
         let result = self
             .customer_gateways
             .update_one(filter, doc! { "$set": update })
