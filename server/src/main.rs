@@ -4994,7 +4994,12 @@ mod tests {
     }
 
     fn dedicated_test_mongo_uri() -> Option<String> {
-        let uri = env_non_empty("SAFEHEAP_TEST_MONGODB_URI")?;
+        let Some(uri) = env_non_empty("SAFEHEAP_TEST_MONGODB_URI") else {
+            eprintln!(
+                "SKIPPED: SAFEHEAP_TEST_MONGODB_URI is unset, so this test never touched MongoDB"
+            );
+            return None;
+        };
         assert!(
             !uri.starts_with("mongodb+srv://"),
             "SAFEHEAP_TEST_MONGODB_URI must be a dedicated non-Atlas test URI"
@@ -5140,6 +5145,126 @@ mod tests {
                 .await
                 .unwrap(),
             "another tenant must not record a deployment"
+        );
+    }
+
+    /// The Mongo-backed routes, not just the Mongo-backed store: a hub credential
+    /// arriving over HTTP has to authorize against a gateway document that really
+    /// lives in MongoDB, and the ingest write has to land there.
+    #[tokio::test]
+    async fn mongo_hub_routes_authorize_and_write_over_http() {
+        let Some(uri) = dedicated_test_mongo_uri() else {
+            return;
+        };
+        let database = format!(
+            "safeheap_http_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let state = AppState::new(mongo_test_config(&uri, &database))
+            .await
+            .expect("dedicated MongoDB test storage must be reachable");
+        let store = state.customer_store();
+        let tenant = TenantId::parse("customer-a").unwrap();
+        let credential = random_token();
+        store
+            .enroll_customer_gateway(
+                &tenant,
+                &CustomerGatewayRecord {
+                    id: "HUB-HTTP".to_string(),
+                    tenant_id: tenant.clone(),
+                    hub_id: "HUB-HTTP".to_string(),
+                    token_hash: hash_token(&credential),
+                    status: GatewayStatus::Active,
+                    created_at_ms: heap::now_ms(),
+                    revoked_at_ms: None,
+                    last_seen_at_ms: None,
+                    firmware_version: None,
+                    queue_depth: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .create_customer_batch(
+                &tenant,
+                &stored_customer_batch("HEAP-H", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant,
+                &stored_customer_sphere("HEAP-H", "SPH-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "HUB-HTTP", "firmwareVersion": "1.4.2", "queueDepth": 12 }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "an enrolled MongoDB gateway must authorize a heartbeat"
+        );
+        let listed = store.customer_gateways(&tenant).await.unwrap();
+        assert_eq!(listed[0].queue_depth, Some(12));
+        assert_eq!(listed[0].firmware_version.as_deref(), Some("1.4.2"));
+        assert!(
+            listed[0].last_seen_at_ms.is_some(),
+            "the heartbeat must be persisted, not just acknowledged"
+        );
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            HeaderMap::new(),
+            customer_ingest_body("HEAP-H", "HUB-HTTP", "SPH-1", 3),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a MongoDB-backed gateway must still refuse a credential-less upload"
+        );
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-H", "HUB-HTTP", "SPH-1", 3),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = response_json(response).await;
+        assert_eq!(stored["accepted"], 1, "the reading must land in MongoDB");
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-H", "HUB-HTTP", "SPH-1", 3),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let duplicate = response_json(response).await;
+        assert_eq!(duplicate["accepted"], 0);
+        assert_eq!(
+            duplicate["duplicates"], 1,
+            "the unique reading key must deduplicate a resend in MongoDB"
         );
     }
 
