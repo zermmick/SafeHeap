@@ -6,12 +6,14 @@ import {
   fetchCurrentUser,
   fetchCustomerBatch,
   listCustomerBatches,
+  listCustomerGateways,
   logoutCurrentUser,
   registerCustomerSphere,
   type AuthenticatedUser,
   type CreateCustomerBatchRequest,
   type CustomerBatchDetail,
   type CustomerCollectionSource,
+  type CustomerGateway,
 } from "../api";
 import type { CustomerBatchRecord, Mode } from "../data";
 
@@ -48,6 +50,8 @@ export default function CustomerSetupPage() {
   const [batches, setBatches] = useState<CustomerBatchRecord[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [detail, setDetail] = useState<CustomerBatchDetail | null>(null);
+  const [gateways, setGateways] = useState<CustomerGateway[]>([]);
+  const [onlineWindowSeconds, setOnlineWindowSeconds] = useState(300);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -96,6 +100,24 @@ export default function CustomerSetupPage() {
     };
   }, [tenantId]);
 
+  useEffect(() => {
+    setGateways([]);
+    if (!tenantId) return;
+    let active = true;
+    listCustomerGateways(tenantId)
+      .then((list) => {
+        if (!active) return;
+        setGateways(list.gateways);
+        setOnlineWindowSeconds(list.onlineWindowSeconds);
+      })
+      .catch((err: unknown) => {
+        if (active) setError(err instanceof Error ? err.message : "Could not load customer hubs");
+      });
+    return () => {
+      active = false;
+    };
+  }, [tenantId]);
+
   function patchForm(patch: Partial<typeof form>) {
     setForm((current) => ({ ...current, ...patch }));
   }
@@ -135,6 +157,9 @@ export default function CustomerSetupPage() {
     setError("");
     try {
       await refreshBatches();
+      const hubs = await listCustomerGateways(tenantId);
+      setGateways(hubs.gateways);
+      setOnlineWindowSeconds(hubs.onlineWindowSeconds);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not list customer batches");
     } finally {
@@ -261,6 +286,7 @@ export default function CustomerSetupPage() {
       setBatches([]);
       setSelectedId("");
       setDetail(null);
+      setGateways([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not sign out");
     } finally {
@@ -532,6 +558,54 @@ export default function CustomerSetupPage() {
           )}
         </section>
       </div>
+
+      <section className="sample-card" style={{ marginTop: "var(--s6)" }}>
+        <div className="sample-card-head">
+          <div>
+            <h2>Hubs</h2>
+            <p>
+              A hub credential is enrolled by a SafeHeap administrator and uploads under its own token. Online
+              means the hub sent a heartbeat inside the API's {onlineWindowSeconds}-second window.
+            </p>
+          </div>
+          {user ? (
+            <button className="btn btn-ghost" onClick={handleRefresh} disabled={busy || !canManage}>
+              Refresh hubs
+            </button>
+          ) : null}
+        </div>
+        {!user ? (
+          <p className="sample-empty">Sign in to see the hubs enrolled for this customer.</p>
+        ) : gateways.length === 0 ? (
+          <p className="sample-empty">No hubs are enrolled for this customer yet.</p>
+        ) : (
+          <table className="sample-table">
+            <thead>
+              <tr>
+                <th>Hub</th>
+                <th>Status</th>
+                <th>Last heartbeat</th>
+                <th>Firmware</th>
+              </tr>
+            </thead>
+            <tbody>
+              {gateways.map((gateway) => (
+                <tr key={gateway.id}>
+                  <td>
+                    <b>{gateway.hubId}</b>
+                  </td>
+                  <td>
+                    {gateway.online ? "Online" : "Offline"}
+                    {gateway.status === "revoked" ? " \u00b7 revoked" : ""}
+                  </td>
+                  <td>{timeLabel(gateway.lastSeenAtMs)}</td>
+                  <td>{gateway.firmwareVersion ?? "\u2014"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
 
       <footer className="sample-card" style={{ marginTop: "var(--s6)" }}>
         <p className="sample-lede">

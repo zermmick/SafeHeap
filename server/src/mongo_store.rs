@@ -638,6 +638,48 @@ impl MongoStore {
         Ok(result.matched_count == 1)
     }
 
+    pub async fn record_customer_heartbeat(
+        &self,
+        tenant_id: &TenantId,
+        hub_id: &str,
+        last_seen_at_ms: i64,
+        firmware_version: Option<&str>,
+    ) -> Result<bool, String> {
+        let mut filter = tenant_gateway_filter(tenant_id, hub_id);
+        filter.insert("status", GatewayStatus::Active.as_str());
+        let mut update = Document::new();
+        update.insert("lastSeenAtMs", last_seen_at_ms);
+        if let Some(firmware_version) = firmware_version {
+            update.insert("firmwareVersion", firmware_version);
+        }
+        let result = self
+            .customer_gateways
+            .update_one(filter, doc! { "$set": update })
+            .await
+            .map_err(|_| "MongoDB gateway heartbeat failed".to_string())?;
+        Ok(result.matched_count == 1)
+    }
+
+    pub async fn customer_gateways_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<CustomerGatewayRecord>, String> {
+        let mut cursor = self
+            .customer_gateways
+            .find(doc! { "tenantId": tenant_id.as_str() })
+            .await
+            .map_err(|_| "MongoDB gateway query failed".to_string())?;
+        let mut gateways = Vec::new();
+        while let Some(gateway) = cursor
+            .try_next()
+            .await
+            .map_err(|_| "MongoDB gateway cursor failed".to_string())?
+        {
+            gateways.push(gateway);
+        }
+        Ok(gateways)
+    }
+
     pub async fn ensure_customer_indexes(&self) -> Result<(), String> {
         let membership_index = IndexOptions::builder()
             .unique(true)

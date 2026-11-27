@@ -102,6 +102,23 @@ export interface CustomerSphereMutation {
   counts: CustomerBatchCounts;
 }
 
+export interface CustomerGateway {
+  id: string;
+  tenantId: string;
+  hubId: string;
+  status: "active" | "revoked";
+  createdAtMs: number;
+  revokedAtMs: number | null;
+  lastSeenAtMs: number | null;
+  firmwareVersion: string | null;
+  online: boolean;
+}
+
+export interface CustomerGatewayList {
+  gateways: CustomerGateway[];
+  onlineWindowSeconds: number;
+}
+
 export interface CustomerMembership {
   customerId: string;
   status: "active" | "suspended";
@@ -328,6 +345,14 @@ export async function collectCustomerSphere(
       body: JSON.stringify({ source }),
     },
   );
+  return parse(response);
+}
+
+export async function listCustomerGateways(customerId: string): Promise<CustomerGatewayList> {
+  const response = await fetch(apiUrl("/api/customer/gateways"), {
+    credentials: "include",
+    headers: customerHeaders(customerId),
+  });
   return parse(response);
 }
 
