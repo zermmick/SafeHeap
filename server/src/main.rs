@@ -1571,6 +1571,9 @@ struct Snapshot {
     telemetry: SensorTelemetry,
 }
 
+// Hub payloads may still carry `yardId` and `cropMode`. Both are dropped rather
+// than trusted: the tenant comes from the hub credential and the crop mode from
+// the stored batch, so a body-supplied value never decides where a reading lands.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchIngestRequest {
@@ -1578,14 +1581,10 @@ struct BatchIngestRequest {
     schema_version: u32,
     #[serde(alias = "batch_id")]
     batch_id: String,
-    #[serde(default, alias = "yard_id")]
-    yard_id: Option<String>,
     #[serde(default, alias = "hub_id")]
     hub_id: Option<String>,
     #[serde(default, alias = "hub_boot_id")]
     hub_boot_id: Option<String>,
-    #[serde(default, alias = "crop_mode")]
-    crop_mode: Option<String>,
     #[serde(default)]
     gateway: Option<GatewayMeta>,
     snapshots: Vec<Snapshot>,
@@ -1598,14 +1597,10 @@ struct SingleIngestRequest {
     schema_version: u32,
     #[serde(alias = "batch_id")]
     batch_id: String,
-    #[serde(default, alias = "yard_id")]
-    yard_id: Option<String>,
     #[serde(default, alias = "hub_id")]
     hub_id: Option<String>,
     #[serde(default, alias = "hub_boot_id")]
     hub_boot_id: Option<String>,
-    #[serde(default, alias = "crop_mode")]
-    crop_mode: Option<String>,
     #[serde(default)]
     gateway: Option<GatewayMeta>,
     #[serde(flatten)]
@@ -1626,10 +1621,8 @@ impl IngestPayload {
             Self::Single(payload) => BatchIngestRequest {
                 schema_version: payload.schema_version,
                 batch_id: payload.batch_id,
-                yard_id: payload.yard_id,
                 hub_id: payload.hub_id,
                 hub_boot_id: payload.hub_boot_id,
-                crop_mode: payload.crop_mode,
                 gateway: payload.gateway,
                 snapshots: vec![payload.snapshot],
             },
@@ -5642,6 +5635,55 @@ mod tests {
         assert_eq!(body["accepted"], 1);
         assert_eq!(body["duplicates"], 0);
         assert_eq!(body["stored"], 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_yard_and_crop_fields_are_accepted_and_ignored() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let mut body = customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7);
+        body["yardId"] = json!("SOMEONE-ELSES-YARD");
+        body["cropMode"] = json!("MODE_COCO_PEAT");
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            body,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "a hub that still sends yardId and cropMode must not be rejected"
+        );
+        let stored = response_json(response).await;
+        assert_eq!(stored["accepted"], 1);
+        assert_eq!(stored["duplicates"], 0);
+
+        let tenant = TenantId::parse("customer-a").unwrap();
+        let batch = state
+            .customer_store()
+            .customer_batch(&tenant, "HEAP-1")
+            .await
+            .unwrap()
+            .expect("the seeded batch must still exist");
+        assert!(
+            matches!(batch.crop_mode, Mode::Copra),
+            "the payload's cropMode must not overwrite the stored batch"
+        );
+        assert_eq!(
+            batch.tenant_id.as_ref(),
+            Some(&tenant),
+            "the payload's yardId must not move the reading to another tenant"
+        );
+        assert_eq!(
+            batch.yard, "Test yard",
+            "the payload's yardId must not overwrite the stored batch"
+        );
     }
 
     #[tokio::test]
