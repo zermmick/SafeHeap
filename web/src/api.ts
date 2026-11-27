@@ -111,6 +111,7 @@ export interface CustomerGateway {
   revokedAtMs: number | null;
   lastSeenAtMs: number | null;
   firmwareVersion: string | null;
+  queueDepth: number | null;
   online: boolean;
 }
 

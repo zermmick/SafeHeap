@@ -586,6 +586,7 @@ export default function CustomerSetupPage() {
                 <th>Status</th>
                 <th>Last heartbeat</th>
                 <th>Firmware</th>
+                <th>Queued readings</th>
               </tr>
             </thead>
             <tbody>
@@ -600,6 +601,7 @@ export default function CustomerSetupPage() {
                   </td>
                   <td>{timeLabel(gateway.lastSeenAtMs)}</td>
                   <td>{gateway.firmwareVersion ?? "\u2014"}</td>
+                  <td>{gateway.queueDepth ?? "\u2014"}</td>
                 </tr>
               ))}
             </tbody>
