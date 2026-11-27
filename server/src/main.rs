@@ -4,6 +4,7 @@ mod mongo_store;
 mod store;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -13,11 +14,22 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    response::Response,
     routing::{get, post},
 };
-use serde::Deserialize;
+use openidconnect::{
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
+    EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse as OidcTokenResponse,
+    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
+    reqwest as oidc_reqwest,
+    url::Url,
+};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_http::{
@@ -27,9 +39,820 @@ use tower_http::{
 };
 use tracing_subscriber::EnvFilter;
 
-use data::{BATCH_ID, Mode};
-use heap::{CollectionSource, HeapRuntime, RiskLevel, SensorTelemetry, SphereNode, TotemCommand};
-use mongo_store::MongoStore;
+use data::{
+    BATCH_ID, CustomerBatchCounts, CustomerBatchRecord, CustomerGatewayRecord, CustomerMembership,
+    CustomerMembershipStatus, CustomerSphereRecord, GatewayStatus, Mode, TenantId,
+    active_memberships_for_identity, customer_counts, reading_dedupe_key,
+};
+use heap::{
+    CollectionSource, GatewayState, HeapRuntime, RiskLevel, SensorTelemetry, SphereNode,
+    TotemCommand,
+};
+use mongo_store::{MongoStore, PendingAuth, SessionIdentity, SessionRecord};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeEnvironment {
+    Development,
+    Production,
+}
+
+impl RuntimeEnvironment {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthStoreMode {
+    MongoDb,
+    Memory,
+}
+
+impl AuthStoreMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MongoDb => "mongodb",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeConfig {
+    environment: RuntimeEnvironment,
+    require_mongodb: bool,
+    mongodb_uri: Option<String>,
+    mongodb_database: String,
+    auth_store_mode: AuthStoreMode,
+    ingest_token: Option<String>,
+    admin_token: Option<String>,
+    allow_shared_ingest_fallback: bool,
+    demo_mutations_enabled: bool,
+    oidc_issuer: Option<String>,
+    oidc_client_id: Option<String>,
+    oidc_client_secret: Option<String>,
+    oidc_redirect_uri: Option<String>,
+    oidc_scopes: Vec<String>,
+    allowed_origins: Vec<String>,
+    session_ttl_secs: u64,
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_bool(name: &str, value: Option<&str>, default: bool) -> Result<bool, String> {
+    match value {
+        None => Ok(default),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err(format!("{name} must be true or false")),
+    }
+}
+
+fn parse_environment(value: Option<&str>) -> Result<RuntimeEnvironment, String> {
+    match value
+        .unwrap_or("development")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "development" | "dev" | "local" => Ok(RuntimeEnvironment::Development),
+        "production" | "prod" => Ok(RuntimeEnvironment::Production),
+        _ => Err("SAFEHEAP_ENV must be development or production".to_string()),
+    }
+}
+
+fn demo_mutations_enabled(
+    environment: RuntimeEnvironment,
+    value: Option<&str>,
+) -> Result<bool, String> {
+    let default = matches!(environment, RuntimeEnvironment::Development);
+    parse_bool("SAFEHEAP_ENABLE_DEMO_MUTATIONS", value, default)
+}
+
+fn parse_u64(name: &str, value: Option<&str>, default: u64) -> Result<u64, String> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{name} must be a positive whole number")),
+    }
+}
+
+fn parse_csv(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_scopes(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("email profile")
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_auth_store_mode(
+    value: Option<&str>,
+    mongodb_uri: Option<&str>,
+    environment: RuntimeEnvironment,
+) -> Result<AuthStoreMode, String> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some("mongodb") => Ok(AuthStoreMode::MongoDb),
+        Some("memory") => Ok(AuthStoreMode::Memory),
+        Some(_) => Err("SAFEHEAP_AUTH_STORE must be mongodb or memory".to_string()),
+        None if mongodb_uri.is_some() => Ok(AuthStoreMode::MongoDb),
+        None if environment == RuntimeEnvironment::Development => Ok(AuthStoreMode::Memory),
+        None => Ok(AuthStoreMode::MongoDb),
+    }
+}
+
+fn normalized_origin(value: &str) -> Option<String> {
+    let parsed = Url::parse(value.trim()).ok()?;
+    let origin = parsed.origin();
+    if parsed.origin().ascii_serialization() == "null" || parsed.path() != "/" {
+        return None;
+    }
+    Some(origin.ascii_serialization())
+}
+
+fn parse_allowed_origins(value: Option<&str>) -> Vec<String> {
+    parse_csv(value)
+        .into_iter()
+        .filter_map(|origin| match normalized_origin(&origin) {
+            Some(origin) => Some(origin),
+            None => {
+                tracing::warn!(origin, "ignoring invalid allowed origin");
+                None
+            }
+        })
+        .collect()
+}
+
+impl RuntimeConfig {
+    fn from_env() -> Result<Self, String> {
+        let environment = parse_environment(std::env::var("SAFEHEAP_ENV").ok().as_deref())?;
+        let require_mongodb = parse_bool(
+            "SAFEHEAP_REQUIRE_MONGODB",
+            std::env::var("SAFEHEAP_REQUIRE_MONGODB").ok().as_deref(),
+            false,
+        )?;
+        let demo_mutations_enabled = demo_mutations_enabled(
+            environment,
+            std::env::var("SAFEHEAP_ENABLE_DEMO_MUTATIONS")
+                .ok()
+                .as_deref(),
+        )?;
+        let session_ttl_secs = parse_u64(
+            "SAFEHEAP_SESSION_TTL_SECS",
+            std::env::var("SAFEHEAP_SESSION_TTL_SECS").ok().as_deref(),
+            86_400,
+        )?;
+        let mongodb_uri = env_non_empty("MONGODB_URI");
+        let auth_store_mode = parse_auth_store_mode(
+            env_non_empty("SAFEHEAP_AUTH_STORE").as_deref(),
+            mongodb_uri.as_deref(),
+            environment,
+        )?;
+        let mut allowed_origins =
+            parse_allowed_origins(std::env::var("SAFEHEAP_ALLOWED_ORIGINS").ok().as_deref());
+        if let Some(origin) = env_non_empty("SAFEHEAP_PUBLIC_ORIGIN")
+            .as_deref()
+            .and_then(normalized_origin)
+        {
+            allowed_origins.push(origin);
+        }
+        allowed_origins.sort();
+        allowed_origins.dedup();
+        let config = Self {
+            environment,
+            require_mongodb,
+            mongodb_uri,
+            mongodb_database: env_non_empty("MONGODB_DATABASE")
+                .unwrap_or_else(|| "safeheap".to_string()),
+            auth_store_mode,
+            ingest_token: env_non_empty("SAFEHEAP_INGEST_TOKEN"),
+            admin_token: env_non_empty("SAFEHEAP_ADMIN_TOKEN"),
+            allow_shared_ingest_fallback: parse_bool(
+                "SAFEHEAP_ALLOW_SHARED_INGEST_FALLBACK",
+                std::env::var("SAFEHEAP_ALLOW_SHARED_INGEST_FALLBACK")
+                    .ok()
+                    .as_deref(),
+                false,
+            )?,
+            demo_mutations_enabled,
+            oidc_issuer: env_non_empty("SAFEHEAP_OIDC_ISSUER"),
+            oidc_client_id: env_non_empty("SAFEHEAP_OIDC_CLIENT_ID"),
+            oidc_client_secret: env_non_empty("SAFEHEAP_OIDC_CLIENT_SECRET"),
+            oidc_redirect_uri: env_non_empty("SAFEHEAP_OIDC_REDIRECT_URI"),
+            oidc_scopes: parse_scopes(std::env::var("SAFEHEAP_OIDC_SCOPES").ok().as_deref()),
+            allowed_origins,
+            session_ttl_secs,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.session_ttl_secs == 0 || self.session_ttl_secs > 604_800 {
+            return Err("SAFEHEAP_SESSION_TTL_SECS must be between 1 and 604800".to_string());
+        }
+        for origin in &self.allowed_origins {
+            if normalized_origin(origin).as_deref() != Some(origin.as_str()) {
+                return Err(format!("invalid allowed origin: {origin}"));
+            }
+        }
+        if self.allow_shared_ingest_fallback && self.ingest_token.is_none() {
+            return Err(
+                "SAFEHEAP_ALLOW_SHARED_INGEST_FALLBACK requires SAFEHEAP_INGEST_TOKEN".to_string(),
+            );
+        }
+
+        let oidc_fields = [
+            ("SAFEHEAP_OIDC_ISSUER", self.oidc_issuer.as_deref()),
+            ("SAFEHEAP_OIDC_CLIENT_ID", self.oidc_client_id.as_deref()),
+            (
+                "SAFEHEAP_OIDC_REDIRECT_URI",
+                self.oidc_redirect_uri.as_deref(),
+            ),
+        ];
+        if oidc_fields.iter().any(|(_, value)| value.is_some())
+            && oidc_fields.iter().any(|(_, value)| value.is_none())
+        {
+            return Err(
+                "OIDC login requires SAFEHEAP_OIDC_ISSUER, SAFEHEAP_OIDC_CLIENT_ID, and SAFEHEAP_OIDC_REDIRECT_URI together"
+                    .to_string(),
+            );
+        }
+        if self.oidc_issuer.is_some() {
+            if self.oidc_scopes.is_empty() {
+                return Err("SAFEHEAP_OIDC_SCOPES must not be empty".to_string());
+            }
+            let issuer = self.oidc_issuer.as_deref().unwrap_or_default();
+            IssuerUrl::new(issuer.to_string())
+                .map_err(|_| "SAFEHEAP_OIDC_ISSUER must be a valid URL".to_string())?;
+            let redirect = self.oidc_redirect_uri.as_deref().unwrap_or_default();
+            let redirect = Url::parse(redirect)
+                .map_err(|_| "SAFEHEAP_OIDC_REDIRECT_URI must be a valid URL".to_string())?;
+            if self.environment == RuntimeEnvironment::Production
+                && (issuer.starts_with("http://") || !matches!(redirect.scheme(), "https"))
+            {
+                return Err("OIDC issuer and redirect URI must use HTTPS in production".to_string());
+            }
+        }
+
+        if self.environment == RuntimeEnvironment::Production
+            && self.auth_store_mode != AuthStoreMode::MongoDb
+        {
+            return Err("SAFEHEAP_AUTH_STORE=memory is not allowed in production".to_string());
+        }
+        if self.auth_store_mode == AuthStoreMode::MongoDb && self.mongodb_uri.is_none() {
+            return Err("SAFEHEAP_AUTH_STORE=mongodb requires MONGODB_URI".to_string());
+        }
+
+        if self.environment != RuntimeEnvironment::Production {
+            return Ok(());
+        }
+        if !self.require_mongodb {
+            return Err("SAFEHEAP_REQUIRE_MONGODB must be true in production".to_string());
+        }
+        if self.mongodb_uri.is_none() {
+            return Err("MONGODB_URI is required in production".to_string());
+        }
+        if self.ingest_token.is_none() {
+            return Err("SAFEHEAP_INGEST_TOKEN is required in production".to_string());
+        }
+        Ok(())
+    }
+}
+
+const SESSION_COOKIE: &str = "safeheap_session";
+const CSRF_COOKIE: &str = "safeheap_csrf";
+const CUSTOMER_ID_HEADERS: [&str; 2] = ["x-safeheap-customer-id", "x-safeheap-tenant-id"];
+const GATEWAY_TOKEN_HEADER: &str = "x-safeheap-gateway-token";
+const PENDING_AUTH_TTL_SECS: i64 = 600;
+const RETURN_TO_MAX_LEN: usize = 512;
+
+#[derive(Clone)]
+struct OidcConfig {
+    redirect_uri: String,
+    scopes: Vec<String>,
+}
+
+type AuthClient = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+#[derive(Clone)]
+struct OidcRuntime {
+    config: OidcConfig,
+    client: AuthClient,
+    http_client: oidc_reqwest::Client,
+}
+
+#[derive(Clone, Default)]
+struct MemoryAuthStore {
+    sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
+    pending_auth: Arc<Mutex<HashMap<String, PendingAuth>>>,
+    memberships: Arc<Mutex<Vec<CustomerMembership>>>,
+}
+
+#[derive(Clone)]
+enum AuthStore {
+    MongoDb,
+    Memory(MemoryAuthStore),
+}
+
+#[derive(Default)]
+struct MemoryCustomerData {
+    batches: HashMap<String, CustomerBatchRecord>,
+    spheres: HashMap<String, CustomerSphereRecord>,
+    gateways: HashMap<String, CustomerGatewayRecord>,
+    readings: HashSet<String>,
+}
+
+#[derive(Clone, Default)]
+struct MemoryCustomerStore {
+    data: Arc<Mutex<MemoryCustomerData>>,
+}
+
+#[derive(Clone)]
+enum CustomerStore {
+    MongoDb(MongoStore),
+    Memory(MemoryCustomerStore),
+}
+
+impl CustomerStore {
+    fn lock_error() -> ApiError {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "customer storage lock poisoned",
+        )
+    }
+
+    fn mongo_error(operation: &str) -> ApiError {
+        tracing::error!(operation = operation, "MongoDB customer operation failed");
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "customer storage is temporarily unavailable",
+        )
+    }
+
+    async fn tenantless_counts(&self) -> Result<(usize, usize, usize), ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .tenantless_counts()
+                .await
+                .map_err(|_| Self::mongo_error("tenant migration report")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok((
+                    data.batches
+                        .values()
+                        .filter(|batch| batch.tenant_id.is_none())
+                        .count(),
+                    data.spheres
+                        .values()
+                        .filter(|sphere| sphere.tenant_id.is_none())
+                        .count(),
+                    0,
+                ))
+            }
+        }
+    }
+
+    async fn create_customer_batch(
+        &self,
+        tenant_id: &TenantId,
+        batch: &CustomerBatchRecord,
+    ) -> Result<(), ApiError> {
+        if batch.tenant_id.as_ref() != Some(tenant_id) {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "batch tenant context is invalid",
+            ));
+        }
+        match self {
+            Self::MongoDb(database) => database
+                .create_customer_batch_for_tenant(tenant_id, batch)
+                .await
+                .map_err(|_| Self::mongo_error("batch create")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                if data.batches.contains_key(&batch.id) {
+                    return Err(error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "could not create batch; the batch ID may already exist",
+                    ));
+                }
+                data.batches.insert(batch.id.clone(), batch.clone());
+                Ok(())
+            }
+        }
+    }
+
+    async fn customer_batch(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+    ) -> Result<Option<CustomerBatchRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_batch_for_tenant(tenant_id, batch_id)
+                .await
+                .map_err(|_| Self::mongo_error("batch read")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .batches
+                    .get(batch_id)
+                    .filter(|batch| batch.tenant_id.as_ref() == Some(tenant_id))
+                    .cloned())
+            }
+        }
+    }
+
+    async fn customer_batch_any(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<CustomerBatchRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_batch(batch_id)
+                .await
+                .map_err(|_| Self::mongo_error("batch lookup")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data.batches.get(batch_id).cloned())
+            }
+        }
+    }
+
+    async fn customer_batches(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<CustomerBatchRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_batches_for_tenant(tenant_id)
+                .await
+                .map_err(|_| Self::mongo_error("batch list")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .batches
+                    .values()
+                    .filter(|batch| batch.tenant_id.as_ref() == Some(tenant_id))
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
+    async fn customer_spheres(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+    ) -> Result<Vec<CustomerSphereRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_spheres_for_tenant(tenant_id, batch_id)
+                .await
+                .map_err(|_| Self::mongo_error("sphere list")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .spheres
+                    .values()
+                    .filter(|sphere| {
+                        sphere.batch_id == batch_id && sphere.tenant_id.as_ref() == Some(tenant_id)
+                    })
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
+    async fn customer_spheres_any(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<CustomerSphereRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_spheres(batch_id)
+                .await
+                .map_err(|_| Self::mongo_error("sphere lookup")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .spheres
+                    .values()
+                    .filter(|sphere| sphere.batch_id == batch_id)
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
+    async fn register_customer_sphere(
+        &self,
+        tenant_id: &TenantId,
+        sphere: &CustomerSphereRecord,
+    ) -> Result<bool, ApiError> {
+        if sphere.tenant_id.as_ref() != Some(tenant_id) {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sphere tenant context is invalid",
+            ));
+        }
+        match self {
+            Self::MongoDb(database) => database
+                .register_customer_sphere_for_tenant(tenant_id, sphere)
+                .await
+                .map_err(|_| Self::mongo_error("sphere registration")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                if data.spheres.contains_key(&sphere.id) {
+                    return Ok(false);
+                }
+                data.spheres.insert(sphere.id.clone(), sphere.clone());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn collect_customer_sphere(
+        &self,
+        tenant_id: &TenantId,
+        sphere_id: &str,
+        collected_at_ms: i64,
+        source: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .collect_customer_sphere_for_tenant(tenant_id, sphere_id, collected_at_ms, source)
+                .await
+                .map_err(|_| Self::mongo_error("sphere collection")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let Some(sphere) = data
+                    .spheres
+                    .get_mut(sphere_id)
+                    .filter(|sphere| sphere.tenant_id.as_ref() == Some(tenant_id))
+                else {
+                    return Ok(false);
+                };
+                sphere.collected_at_ms = Some(collected_at_ms);
+                sphere.collection_source = source.map(str::to_string);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn mark_reporting(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        reports: &[(String, i64)],
+    ) -> Result<usize, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .mark_customer_spheres_reporting_for_tenant(tenant_id, batch_id, reports)
+                .await
+                .map_err(|_| Self::mongo_error("sphere reporting update")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let mut marked = 0usize;
+                for (hardware_id, reported_at_ms) in reports {
+                    let sphere_id = format!("{batch_id}:{hardware_id}");
+                    if let Some(sphere) = data
+                        .spheres
+                        .get_mut(&sphere_id)
+                        .filter(|sphere| sphere.tenant_id.as_ref() == Some(tenant_id))
+                    {
+                        if sphere
+                            .last_reporting_at_ms
+                            .is_none_or(|previous| *reported_at_ms > previous)
+                        {
+                            sphere.last_reporting_at_ms = Some(*reported_at_ms);
+                        }
+                        marked += 1;
+                    }
+                }
+                Ok(marked)
+            }
+        }
+    }
+
+    async fn enroll_customer_gateway(
+        &self,
+        tenant_id: &TenantId,
+        gateway: &CustomerGatewayRecord,
+    ) -> Result<(), ApiError> {
+        if gateway.tenant_id != *tenant_id || gateway.id != gateway.hub_id {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway tenant context is invalid",
+            ));
+        }
+        match self {
+            Self::MongoDb(database) => database
+                .enroll_customer_gateway_for_tenant(tenant_id, gateway)
+                .await
+                .map_err(|err| match err.as_str() {
+                    "gateway is already active" => {
+                        error(StatusCode::CONFLICT, "gateway hub ID is already enrolled")
+                    }
+                    _ => Self::mongo_error("gateway enrollment"),
+                }),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                if data
+                    .gateways
+                    .get(&gateway.id)
+                    .is_some_and(|existing| existing.status == GatewayStatus::Active)
+                {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        "gateway hub ID is already enrolled",
+                    ));
+                }
+                data.gateways.insert(gateway.id.clone(), gateway.clone());
+                Ok(())
+            }
+        }
+    }
+
+    async fn customer_gateway_by_hub(
+        &self,
+        hub_id: &str,
+    ) -> Result<Option<CustomerGatewayRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_gateway_by_hub(hub_id)
+                .await
+                .map_err(|_| Self::mongo_error("gateway lookup")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data.gateways.get(hub_id).cloned())
+            }
+        }
+    }
+
+    async fn customer_gateway_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<CustomerGatewayRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_gateway_by_token_hash(token_hash)
+                .await
+                .map_err(|_| Self::mongo_error("gateway credential lookup")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .gateways
+                    .values()
+                    .find(|gateway| gateway.token_hash == token_hash)
+                    .cloned())
+            }
+        }
+    }
+
+    async fn revoke_customer_gateway(
+        &self,
+        tenant_id: &TenantId,
+        hub_id: &str,
+        revoked_at_ms: i64,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .revoke_customer_gateway_for_tenant(tenant_id, hub_id, revoked_at_ms)
+                .await
+                .map_err(|_| Self::mongo_error("gateway revoke")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let Some(gateway) = data
+                    .gateways
+                    .get_mut(hub_id)
+                    .filter(|gateway| gateway.tenant_id == *tenant_id)
+                else {
+                    return Ok(false);
+                };
+                if gateway.status != GatewayStatus::Active {
+                    return Ok(false);
+                }
+                gateway.status = GatewayStatus::Revoked;
+                gateway.revoked_at_ms = Some(revoked_at_ms);
+                Ok(true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_customer_reading(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        node_id: &str,
+        device_id: &str,
+        boot_id: Option<&str>,
+        seq: u64,
+        telemetry: SensorTelemetry,
+        received_at_ms: i64,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .store_customer_reading_for_tenant(
+                    tenant_id,
+                    batch_id,
+                    node_id,
+                    device_id,
+                    boot_id,
+                    seq,
+                    telemetry,
+                    received_at_ms,
+                )
+                .await
+                .map_err(|_| Self::mongo_error("reading store")),
+            Self::Memory(store) => {
+                let key = format!(
+                    "{}:{}",
+                    tenant_id.as_str(),
+                    reading_dedupe_key(batch_id, device_id, boot_id, seq)
+                );
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data.readings.insert(key))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CustomerContext {
+    membership: CustomerMembership,
+}
+
+impl CustomerContext {
+    fn tenant_id(&self) -> &TenantId {
+        &self.membership.customer_id
+    }
+}
+
+async fn build_oidc_runtime(
+    issuer: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    redirect_uri: &str,
+    scopes: Vec<String>,
+) -> Result<OidcRuntime, String> {
+    let http_client = oidc_reqwest::ClientBuilder::new()
+        .redirect(oidc_reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| format!("could not create OIDC HTTP client: {err}"))?;
+    let issuer_url = IssuerUrl::new(issuer.to_string())
+        .map_err(|_| "SAFEHEAP_OIDC_ISSUER must be a valid URL".to_string())?;
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
+        .await
+        .map_err(|err| format!("OIDC discovery failed: {err}"))?;
+    let client = CoreClient::from_provider_metadata(
+        provider_metadata,
+        ClientId::new(client_id.to_string()),
+        client_secret.map(|secret| ClientSecret::new(secret.to_string())),
+    )
+    .set_redirect_uri(
+        RedirectUrl::new(redirect_uri.to_string())
+            .map_err(|_| "SAFEHEAP_OIDC_REDIRECT_URI must be a valid URL".to_string())?,
+    );
+    Ok(OidcRuntime {
+        config: OidcConfig {
+            redirect_uri: redirect_uri.to_string(),
+            scopes,
+        },
+        client,
+        http_client,
+    })
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -39,32 +862,85 @@ struct AppState {
     persist_gate: Arc<tokio::sync::Mutex<()>>,
     state_path: Arc<PathBuf>,
     mongo: Option<MongoStore>,
+    customer_store: CustomerStore,
+    environment: RuntimeEnvironment,
+    ingest_token: Option<String>,
+    admin_token: Option<String>,
+    allow_shared_ingest_fallback: bool,
+    demo_mutations_enabled: bool,
+    allowed_origins: Vec<String>,
+    session_ttl_secs: u64,
+    oidc: Option<OidcRuntime>,
+    auth_store: AuthStore,
 }
 
 impl AppState {
-    async fn new() -> Result<Self, String> {
-        let mongo_required = std::env::var("SAFEHEAP_REQUIRE_MONGODB")
-            .map(|value| value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let mongo_uri = std::env::var("MONGODB_URI")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let mongo = match mongo_uri {
-            Some(uri) => {
-                let database_name = std::env::var("MONGODB_DATABASE")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| "safeheap".to_string());
-                Some(MongoStore::connect(&uri, &database_name).await?)
-            }
-            None if mongo_required => {
+    async fn new(config: RuntimeConfig) -> Result<Self, String> {
+        config.validate()?;
+        let RuntimeConfig {
+            environment,
+            require_mongodb,
+            mongodb_uri,
+            mongodb_database,
+            auth_store_mode,
+            ingest_token,
+            admin_token,
+            allow_shared_ingest_fallback,
+            demo_mutations_enabled,
+            oidc_issuer,
+            oidc_client_id,
+            oidc_client_secret,
+            oidc_redirect_uri,
+            oidc_scopes,
+            allowed_origins,
+            session_ttl_secs,
+        } = config;
+        let oidc = match (oidc_issuer, oidc_client_id, oidc_redirect_uri) {
+            (Some(issuer), Some(client_id), Some(redirect_uri)) => Some(
+                build_oidc_runtime(
+                    &issuer,
+                    &client_id,
+                    oidc_client_secret.as_deref(),
+                    &redirect_uri,
+                    oidc_scopes,
+                )
+                .await?,
+            ),
+            _ => None,
+        };
+        let mongo = match mongodb_uri {
+            Some(uri) => Some(MongoStore::connect(&uri, &mongodb_database).await?),
+            None if require_mongodb => {
                 return Err("SAFEHEAP_REQUIRE_MONGODB is true but MONGODB_URI is missing".into());
             }
             None => None,
         };
+        let auth_store = match auth_store_mode {
+            AuthStoreMode::MongoDb => {
+                let database = mongo
+                    .as_ref()
+                    .ok_or_else(|| "MongoDB auth storage requires MONGODB_URI".to_string())?;
+                database
+                    .ensure_auth_indexes()
+                    .await
+                    .map_err(|err| format!("could not initialize MongoDB auth storage: {err}"))?;
+                AuthStore::MongoDb
+            }
+            AuthStoreMode::Memory => AuthStore::Memory(MemoryAuthStore::default()),
+        };
+        if let Some(database) = &mongo {
+            database
+                .ensure_customer_indexes()
+                .await
+                .map_err(|err| format!("could not initialize MongoDB customer storage: {err}"))?;
+        }
+        let customer_store = match &mongo {
+            Some(database) => CustomerStore::MongoDb(database.clone()),
+            None => CustomerStore::Memory(MemoryCustomerStore::default()),
+        };
 
         let state_path = Arc::new(store::default_path());
-        let mut runtime = if let Some(database) = &mongo {
+        let runtime = if let Some(database) = &mongo {
             let mut runtime = database.load_heap(BATCH_ID).await?.unwrap_or_default();
             database.load_readings(BATCH_ID, &mut runtime).await?;
             runtime.prune_unknown();
@@ -96,7 +972,414 @@ impl AppState {
             persist_gate: Arc::new(tokio::sync::Mutex::new(())),
             state_path,
             mongo,
+            customer_store,
+            environment,
+            ingest_token,
+            admin_token,
+            allow_shared_ingest_fallback,
+            demo_mutations_enabled,
+            allowed_origins,
+            session_ttl_secs,
+            oidc,
+            auth_store,
         })
+    }
+
+    fn ingest_authorized(&self, headers: &HeaderMap) -> bool {
+        ingest_authorized_with(headers, self.ingest_token.as_deref())
+    }
+
+    fn shared_ingest_fallback_authorized(&self, headers: &HeaderMap) -> bool {
+        self.allow_shared_ingest_fallback && self.ingest_authorized(headers)
+    }
+
+    fn admin_authorized(&self, headers: &HeaderMap) -> bool {
+        admin_authorized_with(headers, self.admin_token.as_deref())
+    }
+
+    async fn upsert_customer_membership(
+        &self,
+        membership: &CustomerMembership,
+    ) -> Result<(), ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .upsert_customer_membership(membership)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut memberships = store.memberships.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "customer membership lock poisoned",
+                    )
+                })?;
+                memberships.retain(|existing| {
+                    existing.issuer != membership.issuer
+                        || existing.oidc_sub != membership.oidc_sub
+                        || existing.customer_id != membership.customer_id
+                });
+                memberships.push(membership.clone());
+                Ok(())
+            }
+        }
+    }
+
+    async fn customer_memberships_for_identity(
+        &self,
+        issuer: &str,
+        oidc_sub: &str,
+    ) -> Result<Vec<CustomerMembership>, ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .customer_memberships_for_identity(issuer, oidc_sub)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => Ok(store
+                .memberships
+                .lock()
+                .map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "customer membership lock poisoned",
+                    )
+                })?
+                .iter()
+                .filter(|membership| membership.issuer == issuer && membership.oidc_sub == oidc_sub)
+                .cloned()
+                .collect()),
+        }
+    }
+
+    async fn active_customer_memberships(
+        &self,
+        identity: &SessionIdentity,
+    ) -> Result<Vec<CustomerMembership>, ApiError> {
+        let memberships = self
+            .customer_memberships_for_identity(&identity.issuer, &identity.oidc_sub)
+            .await?;
+        Ok(
+            active_memberships_for_identity(&memberships, &identity.issuer, &identity.oidc_sub)
+                .into_iter()
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn requested_customer_id(&self, headers: &HeaderMap) -> Result<Option<TenantId>, ApiError> {
+        let mut values = Vec::new();
+        for name in CUSTOMER_ID_HEADERS {
+            for value in headers.get_all(name).iter() {
+                let value = value
+                    .to_str()
+                    .map_err(|_| error(StatusCode::BAD_REQUEST, "customer selection is invalid"))?
+                    .trim();
+                if !value.is_empty() {
+                    values.push(value);
+                }
+            }
+        }
+        if values.len() > 1 && !values.iter().all(|value| *value == values[0]) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "customer selection headers disagree",
+            ));
+        }
+        match values.first() {
+            None => Ok(None),
+            Some(value) => TenantId::parse(value)
+                .map(Some)
+                .map_err(|_| error(StatusCode::BAD_REQUEST, "customer selection is invalid")),
+        }
+    }
+
+    async fn customer_context(&self, headers: &HeaderMap) -> Result<CustomerContext, ApiError> {
+        let identity = self
+            .session_identity(headers)
+            .await?
+            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "authentication required"))?;
+        let requested = self.requested_customer_id(headers)?;
+        let memberships = self.active_customer_memberships(&identity).await?;
+        if memberships.is_empty() {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "no active customer membership for this identity",
+            ));
+        }
+        let membership = match requested {
+            Some(customer_id) => memberships
+                .into_iter()
+                .find(|membership| membership.customer_id == customer_id)
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::FORBIDDEN,
+                        "customer selection is not permitted for this identity",
+                    )
+                })?,
+            None if memberships.len() == 1 => memberships.into_iter().next().unwrap(),
+            None => {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "customer selection is required for this identity",
+                ));
+            }
+        };
+        Ok(CustomerContext { membership })
+    }
+
+    fn mongo_auth(&self) -> Result<&MongoStore, ApiError> {
+        self.mongo.as_ref().ok_or_else(|| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistent auth storage unavailable",
+            )
+        })
+    }
+
+    fn auth_storage_error(&self, message: &str) -> ApiError {
+        tracing::error!(error = message, "auth storage operation failed");
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth storage is temporarily unavailable",
+        )
+    }
+
+    fn session_expiry(&self) -> Result<i64, ApiError> {
+        let ttl_ms = i64::try_from(self.session_ttl_secs)
+            .unwrap_or(i64::MAX)
+            .checked_mul(1_000)
+            .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "session expiry overflow"))?;
+        heap::now_ms()
+            .checked_add(ttl_ms)
+            .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "session expiry overflow"))
+    }
+
+    async fn auth_session(&self, token_hash: &str) -> Result<Option<SessionRecord>, ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .app_session(token_hash)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let sessions = store.sessions.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "session state lock poisoned",
+                    )
+                })?;
+                Ok(sessions.get(token_hash).cloned())
+            }
+        }
+    }
+
+    async fn session_identity(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<SessionIdentity>, ApiError> {
+        let Some(token) = cookie_value(headers, SESSION_COOKIE) else {
+            return Ok(None);
+        };
+        let Some(session) = self.auth_session(&hash_token(token)).await? else {
+            return Ok(None);
+        };
+        if session.revoked || session.expires_at_ms <= heap::now_ms() {
+            return Ok(None);
+        }
+        Ok(Some(session.identity))
+    }
+
+    async fn revoke_session(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let Some(token) = cookie_value(headers, SESSION_COOKIE) else {
+            return Ok(());
+        };
+        let hash = hash_token(token);
+        let now = heap::now_ms();
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .revoke_app_session(&hash, now)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut sessions = store.sessions.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "session state lock poisoned",
+                    )
+                })?;
+                if let Some(session) = sessions.get_mut(&hash) {
+                    session.revoked = true;
+                    session.expires_at_ms = session.expires_at_ms.min(now);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn create_session(
+        &self,
+        identity: SessionIdentity,
+    ) -> Result<(String, String), ApiError> {
+        let session_token = random_token();
+        let csrf_token = random_token();
+        let hash = hash_token(&session_token);
+        let expires_at_ms = self.session_expiry()?;
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .insert_app_session(&hash, &identity, expires_at_ms)
+                .await
+                .map_err(|err| self.auth_storage_error(&err))?,
+            AuthStore::Memory(store) => {
+                let mut sessions = store.sessions.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "session state lock poisoned",
+                    )
+                })?;
+                sessions.retain(|_, session| {
+                    session.expires_at_ms > heap::now_ms() && !session.revoked
+                });
+                sessions.insert(
+                    hash,
+                    SessionRecord {
+                        identity,
+                        expires_at_ms,
+                        revoked: false,
+                    },
+                );
+            }
+        }
+        Ok((session_token, csrf_token))
+    }
+
+    async fn store_pending_auth(
+        &self,
+        state_value: &str,
+        pending: &PendingAuth,
+    ) -> Result<(), ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .insert_pending_auth(state_value, pending, pending.expires_at_ms)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut pending_auth = store.pending_auth.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "auth state lock poisoned",
+                    )
+                })?;
+                let now = heap::now_ms();
+                pending_auth.retain(|_, value| value.expires_at_ms > now);
+                pending_auth.insert(state_value.to_string(), pending.clone());
+                Ok(())
+            }
+        }
+    }
+
+    async fn consume_pending_auth(
+        &self,
+        state_value: &str,
+    ) -> Result<Option<PendingAuth>, ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .consume_pending_auth(state_value, heap::now_ms())
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut pending = store.pending_auth.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "auth state lock poisoned",
+                    )
+                })?;
+                Ok(pending.remove(state_value))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn pending_auth_for_test(
+        &self,
+        state_value: &str,
+    ) -> Result<Option<PendingAuth>, ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .find_pending_auth(state_value)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => Ok(store
+                .pending_auth
+                .lock()
+                .map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "auth state lock poisoned",
+                    )
+                })?
+                .get(state_value)
+                .cloned()),
+        }
+    }
+
+    #[cfg(test)]
+    async fn expire_session_for_test(
+        &self,
+        token_hash: &str,
+        expires_at_ms: i64,
+    ) -> Result<(), ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .set_app_session_expiry(token_hash, expires_at_ms)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut sessions = store.sessions.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "session state lock poisoned",
+                    )
+                })?;
+                if let Some(session) = sessions.get_mut(token_hash) {
+                    session.expires_at_ms = expires_at_ms;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn expire_pending_auth_for_test(
+        &self,
+        state_value: &str,
+        expires_at_ms: i64,
+    ) -> Result<(), ApiError> {
+        match &self.auth_store {
+            AuthStore::MongoDb => self
+                .mongo_auth()?
+                .set_pending_auth_expiry(state_value, expires_at_ms)
+                .await
+                .map_err(|err| self.auth_storage_error(&err)),
+            AuthStore::Memory(store) => {
+                let mut pending_auth = store.pending_auth.lock().map_err(|_| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "auth state lock poisoned",
+                    )
+                })?;
+                if let Some(pending) = pending_auth.get_mut(state_value) {
+                    pending.expires_at_ms = expires_at_ms;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn heap(&self) -> Result<std::sync::MutexGuard<'_, HeapRuntime>, ApiError> {
@@ -143,18 +1426,36 @@ impl AppState {
             "local-json"
         }
     }
+
+    fn customer_store(&self) -> &CustomerStore {
+        &self.customer_store
+    }
 }
 
 type ApiError = (StatusCode, Json<Value>);
 
-fn error(code: StatusCode, message: &str) -> ApiError {
-    (code, Json(json!({ "error": message })))
+fn error(code: StatusCode, message: impl Into<String>) -> ApiError {
+    (code, Json(json!({ "error": message.into() })))
 }
 
 #[derive(Deserialize)]
 struct BatchQuery {
     mode: Option<Mode>,
     wet: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayMeta {
+    received_at_epoch_ms: i64,
+    #[serde(default)]
+    firmware_version: Option<String>,
+    #[serde(default)]
+    wifi_online: Option<bool>,
+    #[serde(default)]
+    storage_healthy: Option<bool>,
+    #[serde(default)]
+    queue_depth: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -178,8 +1479,14 @@ struct BatchIngestRequest {
     batch_id: String,
     #[serde(default, alias = "yard_id")]
     yard_id: Option<String>,
+    #[serde(default, alias = "hub_id")]
+    hub_id: Option<String>,
+    #[serde(default, alias = "hub_boot_id")]
+    hub_boot_id: Option<String>,
     #[serde(default, alias = "crop_mode")]
     crop_mode: Option<String>,
+    #[serde(default)]
+    gateway: Option<GatewayMeta>,
     snapshots: Vec<Snapshot>,
 }
 
@@ -192,8 +1499,14 @@ struct SingleIngestRequest {
     batch_id: String,
     #[serde(default, alias = "yard_id")]
     yard_id: Option<String>,
+    #[serde(default, alias = "hub_id")]
+    hub_id: Option<String>,
+    #[serde(default, alias = "hub_boot_id")]
+    hub_boot_id: Option<String>,
     #[serde(default, alias = "crop_mode")]
     crop_mode: Option<String>,
+    #[serde(default)]
+    gateway: Option<GatewayMeta>,
     #[serde(flatten)]
     snapshot: Snapshot,
 }
@@ -213,7 +1526,10 @@ impl IngestPayload {
                 schema_version: payload.schema_version,
                 batch_id: payload.batch_id,
                 yard_id: payload.yard_id,
+                hub_id: payload.hub_id,
+                hub_boot_id: payload.hub_boot_id,
                 crop_mode: payload.crop_mode,
+                gateway: payload.gateway,
                 snapshots: vec![payload.snapshot],
             },
         }
@@ -234,7 +1550,10 @@ async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "status": "ok",
         "service": "safeheap-api",
         "version": env!("CARGO_PKG_VERSION"),
-        "storage": state.storage_name()
+        "storage": state.storage_name(),
+        "environment": state.environment.as_str(),
+        "demoMutationsEnabled": state.demo_mutations_enabled,
+        "oidcEnabled": state.oidc.is_some()
     })))
 }
 
@@ -258,7 +1577,8 @@ async fn get_batch(
             runtime.auto_realert_demo,
         );
         let collection = heap::collection_summary(&nodes);
-        data::response(mode, wet, nodes, totem, collection)
+        let gateway = runtime.gateway.clone();
+        data::response(mode, wet, nodes, totem, collection, gateway)
     };
     Ok(Json(response))
 }
@@ -430,22 +1750,110 @@ async fn demo_action(
     })))
 }
 
-async fn ingest(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<IngestPayload>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    if !ingest_authorized(&headers) {
-        return Err(error(
-            StatusCode::UNAUTHORIZED,
-            "invalid sensor gateway token",
-        ));
+/// v2 dedupe includes bootId, so a rebooted sphere cannot collide with an
+/// earlier sequence number. v1 keys keep their original shape.
+fn dedupe_key(batch: &str, device_id: &str, boot_id: Option<&str>, seq: u64) -> String {
+    reading_dedupe_key(batch, device_id, boot_id, seq)
+}
+
+fn required(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn valid_planned_sphere_count(value: u32) -> bool {
+    (1..=500).contains(&value)
+}
+
+fn report_time(telemetry: &SensorTelemetry, received_at_ms: i64) -> i64 {
+    telemetry.captured_at_epoch_ms.unwrap_or(received_at_ms)
+}
+
+fn note_reported_device(reports: &mut HashMap<String, i64>, device_id: &str, reported_at_ms: i64) {
+    let latest = reports
+        .entry(device_id.to_string())
+        .or_insert(reported_at_ms);
+    if reported_at_ms > *latest {
+        *latest = reported_at_ms;
     }
-    let payload = payload.into_batch();
-    if payload.schema_version != 1 {
+}
+
+enum IngestTarget {
+    Demo,
+    Customer {
+        tenant_id: TenantId,
+        tenant_by_device: HashMap<String, TenantId>,
+    },
+}
+
+impl IngestTarget {
+    fn is_customer(&self) -> bool {
+        matches!(self, Self::Customer { .. })
+    }
+}
+
+fn customer_ingest_tenants(
+    batch: &CustomerBatchRecord,
+    spheres: &[CustomerSphereRecord],
+) -> Result<(TenantId, HashMap<String, TenantId>), ApiError> {
+    let Some(batch_tenant) = batch.tenant_id.as_ref() else {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "customer batch has no tenant assignment",
+        ));
+    };
+    let mut tenant_by_device = HashMap::new();
+    for sphere in spheres {
+        let Some(sphere_tenant) = sphere.tenant_id.as_ref() else {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "customer sphere has no tenant assignment",
+            ));
+        };
+        if sphere_tenant != batch_tenant {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "customer sphere belongs to a different tenant",
+            ));
+        }
+        tenant_by_device.insert(sphere.hardware_id.clone(), sphere_tenant.clone());
+    }
+    Ok((batch_tenant.clone(), tenant_by_device))
+}
+
+async fn ingest_target(state: &AppState, batch_id: &str) -> Result<IngestTarget, ApiError> {
+    if batch_id == BATCH_ID {
+        return Ok(IngestTarget::Demo);
+    }
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch_any(batch_id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "batch not found"))?;
+    let spheres = store.customer_spheres_any(batch_id).await?;
+    let (tenant_id, tenant_by_device) = customer_ingest_tenants(&batch, &spheres)?;
+    Ok(IngestTarget::Customer {
+        tenant_id,
+        tenant_by_device,
+    })
+}
+
+fn unregistered_devices(payload: &BatchIngestRequest, registered: &HashSet<String>) -> Vec<String> {
+    let mut missing: Vec<String> = payload
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.node_id.trim().to_string())
+        .filter(|device| !registered.contains(device))
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
+fn validate_ingest(payload: &BatchIngestRequest, is_customer: bool) -> Result<(), ApiError> {
+    if !matches!(payload.schema_version, 1 | 2) {
         return Err(error(StatusCode::BAD_REQUEST, "unsupported schema_version"));
     }
-    if payload.batch_id != BATCH_ID {
+    if !is_customer && payload.batch_id != BATCH_ID {
         return Err(error(StatusCode::NOT_FOUND, "batch not found"));
     }
     if payload.snapshots.is_empty() || payload.snapshots.len() > 500 {
@@ -455,14 +1863,60 @@ async fn ingest(
         ));
     }
 
+    let v2 = payload.schema_version == 2;
+    if v2 {
+        if payload.gateway.is_none() || !required(payload.hub_id.as_deref()) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "schemaVersion 2 requires hubId and gateway metadata",
+            ));
+        }
+        if payload.snapshots.iter().any(|snapshot| {
+            (!is_customer
+                && snapshot
+                    .slot_id
+                    .as_deref()
+                    .is_none_or(|slot| slot.trim().is_empty()))
+                || snapshot
+                    .telemetry
+                    .boot_id
+                    .as_deref()
+                    .is_none_or(|boot| boot.trim().is_empty())
+                || snapshot.telemetry.risk_level.is_none()
+                || snapshot
+                    .telemetry
+                    .timestamp_quality
+                    .as_deref()
+                    .is_none_or(|quality| quality.trim().is_empty())
+        }) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                if is_customer {
+                    "schemaVersion 2 requires bootId, riskLevel and timestampQuality"
+                } else {
+                    "schemaVersion 2 requires slotId, bootId, riskLevel and timestampQuality"
+                },
+            ));
+        }
+    }
+
     if payload.snapshots.iter().any(|snapshot| {
         snapshot.node_id.trim().is_empty()
+            || snapshot.node_id.len() > 128
             || snapshot
                 .slot_id
                 .as_deref()
-                .is_some_and(|slot| slot.trim().is_empty())
+                .is_some_and(|slot| slot.trim().is_empty() || slot.len() > 64)
+            || snapshot
+                .telemetry
+                .boot_id
+                .as_deref()
+                .is_some_and(|boot| boot.len() > 128)
     }) {
-        return Err(error(StatusCode::BAD_REQUEST, "node_id is required"));
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "nodeId, slotId and bootId must be valid non-empty identities",
+        ));
     }
     if payload
         .snapshots
@@ -471,25 +1925,22 @@ async fn ingest(
     {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "clock_hours_remaining must stay null until the model is validated",
+            "clockHoursRemaining must stay null until the model is validated",
         ));
     }
+
     if payload.snapshots.iter().any(|snapshot| {
         let telemetry = &snapshot.telemetry;
         !within(telemetry.temperature_c, -40.0, 125.0)
             || !within(telemetry.humidity_pct, 0.0, 100.0)
             || !within(telemetry.moisture_wet_basis_pct, 0.0, 100.0)
             || !within(telemetry.moisture_dry_basis_pct, 0.0, 100.0)
+            || !within(telemetry.water_activity, 0.0, 1.0)
             || !within(telemetry.battery_v, 0.0, 6.0)
             || !within(telemetry.edge_risk_index, 0.0, 100.0)
             || telemetry
                 .rssi_dbm
                 .is_some_and(|value| !(-127..=0).contains(&value))
-            || snapshot.node_id.len() > 128
-            || snapshot
-                .slot_id
-                .as_ref()
-                .is_some_and(|slot| slot.len() > 64)
     }) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -497,26 +1948,227 @@ async fn ingest(
         ));
     }
 
-    tracing::info!(yard_id = ?payload.yard_id, crop_mode = ?payload.crop_mode, snapshots = payload.snapshots.len(), "received gateway ingest batch");
+    if payload.snapshots.iter().any(|snapshot| {
+        let telemetry = &snapshot.telemetry;
+        let derived = telemetry.moisture_wet_basis_pct.is_some()
+            || telemetry.moisture_dry_basis_pct.is_some()
+            || telemetry.water_activity.is_some()
+            || telemetry
+                .risk_level
+                .is_some_and(|level| level != RiskLevel::Unknown);
+        derived
+            && (!required(telemetry.calibration_id.as_deref())
+                || !required(telemetry.calculation_version.as_deref()))
+    }) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "derived values require calibrationId and calculationVersion",
+        ));
+    }
+
+    if payload.snapshots.iter().any(|snapshot| {
+        let telemetry = &snapshot.telemetry;
+        telemetry
+            .quality_flags
+            .as_ref()
+            .is_some_and(|flags| flags.iter().any(|flag| flag == "CALIBRATION_MISSING"))
+            && (telemetry.moisture_wet_basis_pct.is_some()
+                || telemetry.moisture_dry_basis_pct.is_some()
+                || telemetry.water_activity.is_some())
+    }) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "CALIBRATION_MISSING snapshots must not report derived moisture",
+        ));
+    }
+
+    Ok(())
+}
+
+async fn authorize_customer_gateway(
+    state: &AppState,
+    headers: &HeaderMap,
+    hub_id: &str,
+) -> Result<CustomerGatewayRecord, ApiError> {
+    let provided = match headers.get(GATEWAY_TOKEN_HEADER) {
+        Some(value) => Some(
+            value
+                .to_str()
+                .map_err(|_| error(StatusCode::UNAUTHORIZED, "invalid gateway credential"))?,
+        ),
+        None => None,
+    };
+    let gateway = if let Some(credential) = provided
+        .map(str::trim)
+        .filter(|credential| !credential.is_empty())
+    {
+        let token_hash = hash_token(credential);
+        state
+            .customer_store()
+            .customer_gateway_by_token_hash(&token_hash)
+            .await?
+            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid gateway credential"))?
+    } else if state.shared_ingest_fallback_authorized(headers) {
+        state
+            .customer_store()
+            .customer_gateway_by_hub(hub_id)
+            .await?
+            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid gateway credential"))?
+    } else {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "missing gateway credential",
+        ));
+    };
+    if gateway.status != GatewayStatus::Active {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid gateway credential",
+        ));
+    }
+    if gateway.hub_id != hub_id {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "gateway credential does not match this hub",
+        ));
+    }
+    Ok(gateway)
+}
+
+async fn ingest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestPayload>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let payload = payload.into_batch();
+    let is_demo = payload.batch_id == BATCH_ID;
+    let gateway = if is_demo {
+        if !state.ingest_authorized(&headers) {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "invalid sensor gateway token",
+            ));
+        }
+        None
+    } else {
+        let hub_id = payload
+            .hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|hub_id| required(Some(hub_id)))
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "customer ingest requires a hubId"))?;
+        Some(authorize_customer_gateway(&state, &headers, hub_id).await?)
+    };
+    let target = ingest_target(&state, &payload.batch_id).await?;
+    let is_customer = target.is_customer();
+    if let (
+        IngestTarget::Customer {
+            tenant_id: target_tenant,
+            ..
+        },
+        Some(gateway),
+    ) = (&target, &gateway)
+    {
+        if gateway.tenant_id != *target_tenant {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "gateway belongs to a different tenant",
+            ));
+        }
+    }
+    let customer_tenant = match &target {
+        IngestTarget::Customer { tenant_id, .. } => Some(tenant_id.clone()),
+        IngestTarget::Demo => None,
+    };
+    let tenant_by_device = match &target {
+        IngestTarget::Customer {
+            tenant_by_device, ..
+        } => tenant_by_device.clone(),
+        IngestTarget::Demo => HashMap::new(),
+    };
+    validate_ingest(&payload, is_customer)?;
+    if is_customer {
+        let hardware_ids = tenant_by_device.keys().cloned().collect();
+        let missing = unregistered_devices(&payload, &hardware_ids);
+        if !missing.is_empty() {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                format!("unregistered hardware IDs: {}", missing.join(", ")),
+            ));
+        }
+    }
+    let demo_database = if is_customer {
+        None
+    } else {
+        state.mongo.as_ref()
+    };
+
+    let received_at_ms = payload
+        .gateway
+        .as_ref()
+        .map(|gateway| gateway.received_at_epoch_ms)
+        .unwrap_or_else(heap::now_ms);
+    tracing::info!(
+        batch_id = %payload.batch_id,
+        batch_kind = if is_customer { "customer" } else { "demo" },
+        schema_version = payload.schema_version,
+        snapshots = payload.snapshots.len(),
+        "received gateway ingest batch"
+    );
 
     let mut accepted = 0usize;
     let mut duplicates = 0usize;
-    let mut unknown = 0usize;
+    let mut unmapped = 0usize;
+    let mut stored = 0usize;
     let mut accepted_snapshots = Vec::new();
+    let mut accepted_reports: HashMap<String, i64> = HashMap::new();
     for snapshot in &payload.snapshots {
-        let position_id = snapshot.slot_id.as_deref().unwrap_or(&snapshot.node_id);
-        let mut telemetry = snapshot.telemetry.clone();
         let device_id = snapshot.node_id.as_str();
+        let position_id = if is_customer {
+            device_id
+        } else {
+            snapshot.slot_id.as_deref().unwrap_or(device_id)
+        };
+        let mut telemetry = snapshot.telemetry.clone();
         telemetry.hardware_id = Some(snapshot.node_id.clone());
-        let inserted = if let Some(database) = &state.mongo {
-            database
-                .store_reading(
+        let boot_id = telemetry.boot_id.clone();
+        let key = dedupe_key(
+            &payload.batch_id,
+            device_id,
+            boot_id.as_deref(),
+            snapshot.seq,
+        );
+        let inserted = if is_customer {
+            let tenant_id = tenant_by_device.get(device_id).ok_or_else(|| {
+                error(
+                    StatusCode::FORBIDDEN,
+                    "hardware is not registered to a tenant",
+                )
+            })?;
+            state
+                .customer_store()
+                .store_customer_reading(
+                    tenant_id,
                     &payload.batch_id,
                     position_id,
                     device_id,
+                    boot_id.as_deref(),
                     snapshot.seq,
                     telemetry.clone(),
-                    heap::now_ms(),
+                    received_at_ms,
+                )
+                .await?
+        } else if let Some(database) = demo_database {
+            database
+                .store_reading(
+                    &payload.batch_id,
+                    "demo",
+                    position_id,
+                    device_id,
+                    boot_id.as_deref(),
+                    snapshot.seq,
+                    telemetry.clone(),
+                    received_at_ms,
                 )
                 .await
                 .map_err(|err| {
@@ -527,7 +2179,6 @@ async fn ingest(
                     )
                 })?
         } else {
-            let key = format!("{}:{}:{}", payload.batch_id, device_id, snapshot.seq);
             state
                 .seen
                 .lock()
@@ -539,26 +2190,61 @@ async fn ingest(
             duplicates += 1;
         } else {
             accepted += 1;
-            if heap::node_exists(position_id) {
-                accepted_snapshots.push((snapshot, position_id.to_string(), telemetry));
+            if is_customer {
+                note_reported_device(
+                    &mut accepted_reports,
+                    device_id,
+                    report_time(&telemetry, received_at_ms),
+                );
+                stored += 1;
+            } else if heap::node_exists(position_id) {
+                accepted_snapshots.push((snapshot.seq, position_id.to_string(), telemetry));
             } else {
-                unknown += 1;
+                unmapped += 1;
             }
         }
     }
 
-    // Apply newly accepted readings to the live heap, then persist one state snapshot.
-    let mut stored = 0usize;
-    {
-        let mut runtime = state.heap()?;
-        for (reading, position_id, telemetry) in accepted_snapshots {
-            if heap::record_reading(&mut runtime, &position_id, reading.seq, telemetry) {
-                stored += 1;
+    if is_customer {
+        if !accepted_reports.is_empty() {
+            let reports: Vec<(String, i64)> = accepted_reports.into_iter().collect();
+            let tenant_id = customer_tenant
+                .as_ref()
+                .expect("customer tenant was derived");
+            state
+                .customer_store()
+                .mark_reporting(tenant_id, &payload.batch_id, &reports)
+                .await?;
+        }
+    } else {
+        {
+            let mut runtime = state.heap()?;
+            if let Some(gateway) = &payload.gateway {
+                runtime.gateway = GatewayState {
+                    hub_id: payload.hub_id.clone(),
+                    hub_boot_id: payload.hub_boot_id.clone(),
+                    received_at_ms: Some(received_at_ms),
+                    firmware_version: gateway.firmware_version.clone(),
+                    wifi_online: gateway.wifi_online,
+                    storage_healthy: gateway.storage_healthy,
+                    queue_depth: gateway.queue_depth,
+                };
+            }
+            for (seq, position_id, telemetry) in accepted_snapshots {
+                if heap::record_reading_with(
+                    &mut runtime,
+                    &position_id,
+                    seq,
+                    telemetry,
+                    received_at_ms,
+                ) {
+                    stored += 1;
+                }
             }
         }
-    }
-    if stored > 0 {
-        state.persist().await?;
+        if stored > 0 || payload.gateway.is_some() {
+            state.persist().await?;
+        }
     }
 
     Ok((
@@ -568,19 +2254,16 @@ async fn ingest(
             "accepted": accepted,
             "duplicates": duplicates,
             "stored": stored,
-            "unknown": unknown,
-            "schemaVersion": payload.schema_version
+            "unmapped": unmapped,
+            "rejected": 0,
+            "schemaVersion": payload.schema_version,
+            "gateway": { "lastReceiptMs": received_at_ms }
         })),
     ))
 }
 
-/// Optional shared secret for gateway uploads. Configure before connecting a
-/// physical hub; local development remains easy when the variable is unset.
-fn ingest_authorized(headers: &HeaderMap) -> bool {
-    let Some(expected) = std::env::var("SAFEHEAP_INGEST_TOKEN")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    else {
+fn ingest_authorized_with(headers: &HeaderMap, expected: Option<&str>) -> bool {
+    let Some(expected) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
         return true;
     };
     headers
@@ -589,8 +2272,2974 @@ fn ingest_authorized(headers: &HeaderMap) -> bool {
         .is_some_and(|provided| provided == expected)
 }
 
+fn admin_authorized_with(headers: &HeaderMap, expected: Option<&str>) -> bool {
+    let Some(expected) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    headers
+        .get("x-safeheap-admin-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| provided == expected)
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find_map(|(key, value)| (key.trim() == name).then_some(value.trim()))
+}
+
+fn cookie_header(name: &str, value: &str, max_age: u64, http_only: bool) -> HeaderValue {
+    let http_only = if http_only { "; HttpOnly" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Max-Age={max_age}; Secure; SameSite=Lax{http_only}"
+    ))
+    .expect("cookie value is valid")
+}
+
+fn clear_cookie_header(name: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("{name}=; Path=/; Max-Age=0; Secure; SameSite=Lax"))
+        .expect("cookie value is valid")
+}
+
+fn safe_return_to(value: Option<String>) -> String {
+    let Some(value) = value else {
+        return "/".to_string();
+    };
+    if value.is_empty()
+        || value.len() > RETURN_TO_MAX_LEN
+        || !value.starts_with('/')
+        || value.starts_with("//")
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return "/".to_string();
+    }
+    value
+}
+
+fn strict_origin_ok_with(
+    headers: &HeaderMap,
+    environment: RuntimeEnvironment,
+    allowed_origins: &[String],
+) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(origin) else {
+        return false;
+    };
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.username() != ""
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let canonical = parsed.origin().ascii_serialization();
+    if canonical != origin.trim_end_matches('/') {
+        return false;
+    }
+    if !allowed_origins.is_empty() {
+        return allowed_origins.iter().any(|value| value == &canonical);
+    }
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| *value == "http" || *value == "https")
+        .unwrap_or_else(|| {
+            if environment == RuntimeEnvironment::Production {
+                "https"
+            } else {
+                "http"
+            }
+        });
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    canonical == format!("{scheme}://{host}")
+}
+
+fn csrf_authorized_with(
+    headers: &HeaderMap,
+    environment: RuntimeEnvironment,
+    allowed_origins: &[String],
+) -> bool {
+    if !strict_origin_ok_with(headers, environment, allowed_origins) {
+        return false;
+    }
+    let Some(cookie) = cookie_value(headers, CSRF_COOKIE) else {
+        return false;
+    };
+    let Some(provided) = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    hash_token(cookie) == hash_token(provided)
+}
+
+#[derive(Deserialize)]
+struct AuthLoginQuery {
+    #[serde(default, alias = "returnTo")]
+    return_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Query(query): Query<AuthLoginQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let oidc = state.oidc.clone().ok_or_else(|| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OIDC login is not configured",
+        )
+    })?;
+    state.revoke_session(&headers).await?;
+
+    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+    let (auth_url, csrf_token, nonce) = oidc
+        .client
+        .authorize_url(
+            CoreAuthenticationFlow::AuthorizationCode,
+            CsrfToken::new_random,
+            Nonce::new_random,
+        )
+        .add_scopes(oidc.config.scopes.iter().cloned().map(Scope::new))
+        .set_pkce_challenge(pkce_challenge)
+        .url();
+
+    let now = heap::now_ms();
+    let pending = PendingAuth {
+        nonce: nonce.secret().clone(),
+        pkce_verifier: pkce_verifier.secret().clone(),
+        return_to: safe_return_to(query.return_to),
+        created_at_ms: now,
+        expires_at_ms: now + PENDING_AUTH_TTL_SECS * 1_000,
+    };
+    state
+        .store_pending_auth(csrf_token.secret(), &pending)
+        .await?;
+
+    Ok(Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, auth_url.to_string())
+        .header(header::SET_COOKIE, clear_cookie_header(SESSION_COOKIE))
+        .header(header::SET_COOKIE, clear_cookie_header(CSRF_COOKIE))
+        .body(Body::empty())
+        .expect("auth redirect is valid"))
+}
+
+async fn auth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<AuthCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let oidc = state.oidc.clone().ok_or_else(|| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OIDC login is not configured",
+        )
+    })?;
+    if let Some(provider_error) = query.error {
+        tracing::warn!(provider_error = %provider_error, "OIDC provider returned an error");
+        return Err(error(StatusCode::BAD_REQUEST, "OIDC login was denied"));
+    }
+    let code = query
+        .code
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "OIDC callback is missing code"))?;
+    let state_value = query
+        .state
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "OIDC callback is missing state"))?;
+
+    let pending = state
+        .consume_pending_auth(&state_value)
+        .await?
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "OIDC state is invalid or expired"))?;
+    if pending.expires_at_ms <= heap::now_ms() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "OIDC state is invalid or expired",
+        ));
+    }
+
+    let redirect_url = RedirectUrl::new(oidc.config.redirect_uri.clone()).map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "OIDC redirect URI is invalid",
+        )
+    })?;
+    let token_response = oidc
+        .client
+        .exchange_code(AuthorizationCode::new(code))
+        .map_err(|err| {
+            tracing::error!(error = %err, "OIDC token exchange could not start");
+            error(StatusCode::BAD_GATEWAY, "OIDC token exchange failed")
+        })?
+        .set_pkce_verifier(PkceCodeVerifier::new(pending.pkce_verifier))
+        .set_redirect_uri(Cow::Owned(redirect_url))
+        .request_async(&oidc.http_client)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "OIDC token exchange failed");
+            error(StatusCode::BAD_GATEWAY, "OIDC token exchange failed")
+        })?;
+    let id_token = token_response.id_token().ok_or_else(|| {
+        error(
+            StatusCode::BAD_GATEWAY,
+            "OIDC token response is missing ID token",
+        )
+    })?;
+    let verifier = oidc.client.id_token_verifier();
+    let nonce = Nonce::new(pending.nonce);
+    let identity = {
+        let claims = id_token.claims(&verifier, &nonce).map_err(|err| {
+            tracing::error!(error = %err, "OIDC ID token validation failed");
+            error(StatusCode::BAD_GATEWAY, "OIDC ID token validation failed")
+        })?;
+        SessionIdentity {
+            oidc_sub: claims.subject().as_str().to_string(),
+            issuer: claims.issuer().to_string(),
+        }
+    };
+    let (session_token, csrf_token) = state.create_session(identity).await?;
+
+    Ok(Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, pending.return_to)
+        .header(
+            header::SET_COOKIE,
+            cookie_header(SESSION_COOKIE, &session_token, state.session_ttl_secs, true),
+        )
+        .header(
+            header::SET_COOKIE,
+            cookie_header(CSRF_COOKIE, &csrf_token, state.session_ttl_secs, false),
+        )
+        .body(Body::empty())
+        .expect("auth redirect is valid"))
+}
+
+async fn auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    state.revoke_session(&headers).await?;
+    Ok(Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::SET_COOKIE, clear_cookie_header(SESSION_COOKIE))
+        .header(header::SET_COOKIE, clear_cookie_header(CSRF_COOKIE))
+        .body(Body::empty())
+        .expect("logout response is valid"))
+}
+
+async fn auth_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let identity = state
+        .session_identity(&headers)
+        .await?
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "authentication required"))?;
+    let memberships = state.active_customer_memberships(&identity).await?;
+    let permitted = memberships
+        .iter()
+        .map(|membership| {
+            json!({
+                "customerId": membership.customer_id.as_str(),
+                "status": membership.status.as_str(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let tenant_ids = memberships
+        .iter()
+        .map(|membership| membership.customer_id.as_str())
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "authenticated": true,
+        "sub": identity.oidc_sub,
+        "issuer": identity.issuer,
+        "tenantIds": tenant_ids,
+        "memberships": permitted
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProvisionCustomerMembershipRequest {
+    issuer: String,
+    oidc_sub: String,
+    customer_id: String,
+    status: Option<CustomerMembershipStatus>,
+}
+
+#[derive(Deserialize)]
+struct CustomerMembershipQuery {
+    issuer: String,
+    #[serde(alias = "oidcSub")]
+    sub: String,
+}
+
+async fn provision_customer_membership(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ProvisionCustomerMembershipRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !state.admin_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid customer admin token",
+        ));
+    }
+    let issuer = body.issuer.trim();
+    IssuerUrl::new(issuer.to_string())
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "issuer must be a valid URL"))?;
+    let oidc_sub = customer_text(&body.oidc_sub, 256)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "sub must be a non-empty identity"))?;
+    let customer_id = TenantId::parse(&body.customer_id).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "customerId must be a stable simple ID",
+        )
+    })?;
+    let membership = CustomerMembership {
+        issuer: issuer.to_string(),
+        oidc_sub,
+        customer_id,
+        status: body.status.unwrap_or_default(),
+        created_at_ms: heap::now_ms(),
+    };
+    state.upsert_customer_membership(&membership).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "membership": membership })),
+    ))
+}
+
+async fn list_customer_memberships(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CustomerMembershipQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.admin_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid customer admin token",
+        ));
+    }
+    let memberships = state
+        .customer_memberships_for_identity(query.issuer.trim(), query.sub.trim())
+        .await?;
+    Ok(Json(json!({
+        "issuer": query.issuer,
+        "sub": query.sub,
+        "memberships": memberships
+    })))
+}
+
+async fn tenant_migration_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if !state.admin_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid customer admin token",
+        ));
+    }
+    let (customer_batches, customer_spheres, readings) =
+        state.customer_store().tenantless_counts().await?;
+    Ok(Json(json!({
+        "customerBatchesWithoutTenantId": customer_batches,
+        "customerSpheresWithoutTenantId": customer_spheres,
+        "readingsWithoutTenantId": readings,
+        "assignmentPerformed": false
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollCustomerGatewayRequest {
+    tenant_id: String,
+    hub_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeCustomerGatewayRequest {
+    tenant_id: String,
+    hub_id: String,
+}
+
+fn customer_gateway_view(gateway: &CustomerGatewayRecord) -> Value {
+    let mut value = json!(gateway);
+    if let Some(map) = value.as_object_mut() {
+        map.remove("tokenHash");
+        if let Some(id) = map.remove("_id") {
+            map.insert("id".to_string(), id);
+        }
+    }
+    value
+}
+
+async fn enroll_customer_gateway(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EnrollCustomerGatewayRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !state.admin_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid customer admin token",
+        ));
+    }
+    let tenant_id = TenantId::parse(&body.tenant_id).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "tenantId must be a stable simple ID",
+        )
+    })?;
+    let hub_id = customer_text(&body.hub_id, 128)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "hubId must be a stable simple ID"))?;
+    let credential = random_token();
+    let gateway = CustomerGatewayRecord {
+        id: hub_id.clone(),
+        tenant_id: tenant_id.clone(),
+        hub_id,
+        token_hash: hash_token(&credential),
+        status: GatewayStatus::Active,
+        created_at_ms: heap::now_ms(),
+        revoked_at_ms: None,
+    };
+    state
+        .customer_store()
+        .enroll_customer_gateway(&tenant_id, &gateway)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "gateway": customer_gateway_view(&gateway),
+            "credential": credential
+        })),
+    ))
+}
+
+async fn revoke_customer_gateway(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeCustomerGatewayRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.admin_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid customer admin token",
+        ));
+    }
+    let tenant_id = TenantId::parse(&body.tenant_id).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "tenantId must be a stable simple ID",
+        )
+    })?;
+    let hub_id = customer_text(&body.hub_id, 128)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "hubId must be a stable simple ID"))?;
+    let gateway = state
+        .customer_store()
+        .customer_gateway_by_hub(&hub_id)
+        .await?
+        .filter(|gateway| gateway.tenant_id == tenant_id)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "active gateway not found"))?;
+    let revoked_at_ms = heap::now_ms();
+    let revoked = state
+        .customer_store()
+        .revoke_customer_gateway(&tenant_id, &hub_id, revoked_at_ms)
+        .await?;
+    if !revoked {
+        return Err(error(StatusCode::NOT_FOUND, "active gateway not found"));
+    }
+    let mut revoked_view = customer_gateway_view(&gateway);
+    if let Some(map) = revoked_view.as_object_mut() {
+        map.insert("status".to_string(), json!(GatewayStatus::Revoked.as_str()));
+        map.insert("revokedAtMs".to_string(), json!(revoked_at_ms));
+    }
+    Ok(Json(json!({ "gateway": revoked_view })))
+}
+
 fn within(value: Option<f64>, min: f64, max: f64) -> bool {
     value.is_none_or(|value| value.is_finite() && (min..=max).contains(&value))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateCustomerBatchRequest {
+    batch_id: String,
+    customer: String,
+    heap: String,
+    yard: String,
+    crop_mode: Mode,
+    weight_kg: Option<u32>,
+    planned_spheres: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterCustomerSphereRequest {
+    hardware_id: String,
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectCustomerSphereRequest {
+    source: Option<String>,
+}
+
+fn customer_text(value: &str, max: usize) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > max {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn customer_id(value: &str, max: usize) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn customer_batch_id(value: &str) -> Option<String> {
+    customer_id(value, 64).filter(|id| id != BATCH_ID)
+}
+
+fn api_customer_record<T: Serialize>(record: &T) -> Value {
+    let mut value = serde_json::to_value(record).expect("customer records are serializable");
+    if let Value::Object(object) = &mut value {
+        if let Some(id) = object.remove("_id") {
+            object.insert("id".to_string(), id);
+        }
+    }
+    value
+}
+
+fn collection_source(value: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else {
+        return Ok(Some("MANUAL".to_string()));
+    };
+    let source = value.trim().to_ascii_uppercase();
+    if matches!(source.as_str(), "QR" | "NFC" | "GATEWAY" | "MANUAL") {
+        Ok(Some(source))
+    } else {
+        Err(error(
+            StatusCode::BAD_REQUEST,
+            "source must be QR, NFC, GATEWAY or MANUAL",
+        ))
+    }
+}
+
+async fn create_customer_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateCustomerBatchRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let context = state.customer_context(&headers).await?;
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    let batch_id = customer_batch_id(&body.batch_id).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "batchId must be a stable non-demo ID",
+        )
+    })?;
+    let customer = customer_text(&body.customer, 120)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "customer must be a non-empty name"))?;
+    let heap_name = customer_text(&body.heap, 120)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "heap must be a non-empty name"))?;
+    let yard = customer_text(&body.yard, 120)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "yard must be a non-empty location"))?;
+    if !valid_planned_sphere_count(body.planned_spheres) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "plannedSpheres must be between 1 and 500",
+        ));
+    }
+    if body
+        .weight_kg
+        .is_some_and(|weight| weight == 0 || weight > 1_000_000)
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "weightKg must be positive and below 1000000",
+        ));
+    }
+
+    let batch = CustomerBatchRecord {
+        id: batch_id,
+        tenant_id: Some(context.tenant_id().clone()),
+        customer,
+        heap: heap_name,
+        yard,
+        crop_mode: body.crop_mode,
+        weight_kg: body.weight_kg,
+        planned_spheres: body.planned_spheres,
+        created_at_ms: heap::now_ms(),
+    };
+    state
+        .customer_store()
+        .create_customer_batch(context.tenant_id(), &batch)
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "batch": api_customer_record(&batch) })),
+    ))
+}
+
+async fn list_customer_batches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    let batches = state
+        .customer_store()
+        .customer_batches(context.tenant_id())
+        .await?;
+    Ok(Json(json!({
+        "batches": batches.iter().map(api_customer_record).collect::<Vec<_>>()
+    })))
+}
+
+async fn get_customer_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch(context.tenant_id(), &id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
+    let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    let counts: CustomerBatchCounts = customer_counts(&batch, &spheres);
+    Ok(Json(json!({
+        "batch": api_customer_record(&batch),
+        "spheres": spheres.iter().map(api_customer_record).collect::<Vec<_>>(),
+        "counts": counts,
+    })))
+}
+
+async fn register_customer_sphere(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RegisterCustomerSphereRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let context = state.customer_context(&headers).await?;
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    let hardware_id = customer_id(&body.hardware_id, 128).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "hardwareId must be a stable simple ID",
+        )
+    })?;
+    let label = match body.label {
+        Some(label) => Some(customer_text(&label, 120).ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "label must be at most 120 characters",
+            )
+        })?),
+        None => None,
+    };
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch(context.tenant_id(), &id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
+    let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    if spheres.len() >= batch.planned_spheres as usize {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "planned sphere count has been reached",
+        ));
+    }
+
+    let sphere = CustomerSphereRecord {
+        id: format!("{id}:{hardware_id}"),
+        tenant_id: Some(context.tenant_id().clone()),
+        batch_id: id.clone(),
+        hardware_id,
+        label,
+        registered_at_ms: heap::now_ms(),
+        last_reporting_at_ms: None,
+        collected_at_ms: None,
+        collection_source: None,
+    };
+    let inserted = store
+        .register_customer_sphere(context.tenant_id(), &sphere)
+        .await?;
+    if !inserted {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "hardwareId is already registered in this batch",
+        ));
+    }
+
+    let saved_spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    let counts = customer_counts(&batch, &saved_spheres);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "sphere": api_customer_record(&sphere), "counts": counts })),
+    ))
+}
+
+async fn collect_customer_sphere(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((id, hardware_id)): AxumPath<(String, String)>,
+    Json(body): Json<CollectCustomerSphereRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "hardwareId must be a stable simple ID",
+        )
+    })?;
+    let source = collection_source(body.source)?;
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch(context.tenant_id(), &id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
+    let sphere_id = format!("{id}:{hardware_id}");
+    let updated = store
+        .collect_customer_sphere(
+            context.tenant_id(),
+            &sphere_id,
+            heap::now_ms(),
+            source.as_deref(),
+        )
+        .await?;
+    if !updated {
+        return Err(error(StatusCode::NOT_FOUND, "sphere not registered"));
+    }
+    let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    let sphere = spheres
+        .iter()
+        .find(|sphere| sphere.id == sphere_id)
+        .expect("collected sphere remains listed");
+    let counts = customer_counts(&batch, &spheres);
+    Ok(Json(
+        json!({ "sphere": api_customer_record(sphere), "counts": counts }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Form, body::Body, extract::Request};
+    use chrono::{Duration as ChronoDuration, Utc};
+    use heap::{RiskSource, build_nodes, record_reading_with};
+    use openidconnect::{
+        Audience, AuthUrl, EmptyAdditionalClaims, EmptyAdditionalProviderMetadata, IdTokenClaims,
+        JsonWebKeySetUrl, ResponseTypes, StandardClaims, SubjectIdentifier, TokenUrl,
+        core::{
+            CoreHmacKey, CoreIdToken, CoreJwsSigningAlgorithm, CoreResponseType,
+            CoreSubjectIdentifierType,
+        },
+    };
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    const V2_FIXTURE: &str = include_str!("../../shared/sample-ingest-v2.json");
+
+    fn v2_fixture() -> BatchIngestRequest {
+        serde_json::from_str(V2_FIXTURE).expect("v2 fixture parses")
+    }
+
+    #[test]
+    fn v2_fixture_validates() {
+        let payload = v2_fixture();
+        validate_ingest(&payload, false).expect("fixture passes validation");
+        assert_eq!(payload.schema_version, 2);
+        assert_eq!(
+            payload
+                .gateway
+                .as_ref()
+                .map(|gateway| gateway.received_at_epoch_ms),
+            Some(1_764_057_600_000)
+        );
+    }
+
+    #[test]
+    fn v2_same_sequence_new_boot_validates_and_changes_dedupe_key() {
+        let base = v2_fixture();
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["gateway"]["receivedAtEpochMs"] = json!(1_764_057_660_000_i64);
+        value["snapshots"][0]["bootId"] = json!("sphere-a1-boot-2");
+        value["snapshots"][0]["capturedAtEpochMs"] = json!(1_764_057_655_000_i64);
+        let reboot: BatchIngestRequest = serde_json::from_value(value).unwrap();
+
+        validate_ingest(&reboot, false).expect("reboot payload passes validation");
+        assert_eq!(reboot.snapshots[0].seq, base.snapshots[0].seq);
+        assert_ne!(
+            dedupe_key(
+                &base.batch_id,
+                "DEV-A1-1",
+                Some("sphere-a1-boot-1"),
+                base.snapshots[0].seq
+            ),
+            dedupe_key(
+                &base.batch_id,
+                "DEV-A1-1",
+                Some("sphere-a1-boot-2"),
+                reboot.snapshots[0].seq
+            )
+        );
+    }
+
+    #[test]
+    fn v2_dedupe_key_includes_boot_id() {
+        assert_ne!(
+            dedupe_key("B", "DEV-1", Some("boot-a"), 7),
+            dedupe_key("B", "DEV-1", Some("boot-b"), 7)
+        );
+        assert_eq!(
+            dedupe_key("B", "DEV-1", None, 7),
+            dedupe_key("B", "DEV-1", Some("  "), 7)
+        );
+    }
+
+    #[test]
+    fn v2_rejects_missing_risk_and_unvalidated_clock() {
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["snapshots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("riskLevel");
+        let payload: BatchIngestRequest = serde_json::from_value(value).unwrap();
+        assert!(validate_ingest(&payload, false).is_err());
+
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["snapshots"][0]["clockHoursRemaining"] = json!(12.0);
+        let payload: BatchIngestRequest = serde_json::from_value(value).unwrap();
+        assert!(validate_ingest(&payload, false).is_err());
+    }
+
+    #[test]
+    fn hub_risk_is_authoritative_and_receipt_time_is_preserved() {
+        let mut runtime = HeapRuntime::default();
+        let telemetry = SensorTelemetry {
+            moisture_wet_basis_pct: Some(9.0),
+            risk_level: Some(RiskLevel::Critical),
+            ..SensorTelemetry::default()
+        };
+        assert!(record_reading_with(
+            &mut runtime,
+            "A1-1",
+            1,
+            telemetry,
+            1_764_057_600_000
+        ));
+
+        let node = build_nodes(Mode::Copra, false, &runtime)
+            .into_iter()
+            .find(|node| node.id == "A1-1")
+            .unwrap();
+        assert_eq!(node.risk_level, RiskLevel::Critical);
+        assert_eq!(node.risk_source, RiskSource::Hub);
+        assert_eq!(node.received_at_ms, Some(1_764_057_600_000));
+    }
+
+    #[test]
+    fn customer_admin_token_is_required() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-safeheap-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        assert!(admin_authorized_with(&headers, Some("admin-secret")));
+        assert!(!admin_authorized_with(&headers, Some("other-secret")));
+        assert!(!admin_authorized_with(&headers, None));
+        assert!(!admin_authorized_with(
+            &HeaderMap::new(),
+            Some("admin-secret")
+        ));
+    }
+
+    #[test]
+    fn ingest_token_is_required_when_configured() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-safeheap-token",
+            HeaderValue::from_static("gateway-secret"),
+        );
+        assert!(ingest_authorized_with(&headers, Some("gateway-secret")));
+        assert!(!ingest_authorized_with(&headers, Some("other-secret")));
+        assert!(!ingest_authorized_with(
+            &HeaderMap::new(),
+            Some("gateway-secret")
+        ));
+        assert!(ingest_authorized_with(&HeaderMap::new(), None));
+        assert!(ingest_authorized_with(&HeaderMap::new(), Some("  ")));
+    }
+
+    #[test]
+    fn planned_sphere_count_bounds_are_explicit() {
+        assert!(valid_planned_sphere_count(1));
+        assert!(valid_planned_sphere_count(500));
+        assert!(!valid_planned_sphere_count(0));
+        assert!(!valid_planned_sphere_count(501));
+    }
+
+    #[test]
+    fn customer_last_report_prefers_capture_time_and_keeps_latest() {
+        let mut reports = HashMap::new();
+        let captured = SensorTelemetry {
+            captured_at_epoch_ms: Some(100),
+            ..SensorTelemetry::default()
+        };
+        note_reported_device(&mut reports, "SPH-1", report_time(&captured, 200));
+        assert_eq!(reports.get("SPH-1"), Some(&100));
+
+        let uncaptured = SensorTelemetry::default();
+        note_reported_device(&mut reports, "SPH-1", report_time(&uncaptured, 150));
+        assert_eq!(reports.get("SPH-1"), Some(&150));
+
+        let later = SensorTelemetry {
+            captured_at_epoch_ms: Some(300),
+            ..SensorTelemetry::default()
+        };
+        note_reported_device(&mut reports, "SPH-1", report_time(&later, 400));
+        assert_eq!(reports.get("SPH-1"), Some(&300));
+
+        let older = SensorTelemetry {
+            captured_at_epoch_ms: Some(90),
+            ..SensorTelemetry::default()
+        };
+        note_reported_device(&mut reports, "SPH-1", report_time(&older, 120));
+        assert_eq!(reports.get("SPH-1"), Some(&300));
+
+        note_reported_device(&mut reports, "SPH-2", report_time(&uncaptured, 150));
+        assert_eq!(reports.get("SPH-2"), Some(&150));
+    }
+
+    #[test]
+    fn customer_ids_reject_unsafe_values() {
+        assert_eq!(customer_id("HEAP-001", 64).as_deref(), Some("HEAP-001"));
+        assert!(customer_id("bad id", 64).is_none());
+        assert!(customer_id("../etc", 64).is_none());
+        assert!(customer_id("a/b", 64).is_none());
+    }
+
+    #[test]
+    fn customer_collection_source_is_explicit() {
+        assert_eq!(collection_source(None).unwrap().as_deref(), Some("MANUAL"));
+        assert_eq!(
+            collection_source(Some(" nfc ".to_string()))
+                .unwrap()
+                .as_deref(),
+            Some("NFC")
+        );
+        assert!(collection_source(Some("DEMO".to_string())).is_err());
+    }
+
+    #[test]
+    fn customer_counts_come_from_saved_records() {
+        let batch = CustomerBatchRecord {
+            id: "HEAP-1".to_string(),
+            tenant_id: None,
+            customer: "Customer".to_string(),
+            heap: "Heap".to_string(),
+            yard: "Yard".to_string(),
+            crop_mode: Mode::Copra,
+            weight_kg: None,
+            planned_spheres: 3,
+            created_at_ms: 1,
+        };
+        let spheres = vec![
+            CustomerSphereRecord {
+                id: "HEAP-1:SPH-1".to_string(),
+                tenant_id: None,
+                batch_id: "HEAP-1".to_string(),
+                hardware_id: "SPH-1".to_string(),
+                label: None,
+                registered_at_ms: 2,
+                last_reporting_at_ms: Some(3),
+                collected_at_ms: None,
+                collection_source: None,
+            },
+            CustomerSphereRecord {
+                id: "HEAP-1:SPH-2".to_string(),
+                tenant_id: None,
+                batch_id: "HEAP-1".to_string(),
+                hardware_id: "SPH-2".to_string(),
+                label: None,
+                registered_at_ms: 4,
+                last_reporting_at_ms: None,
+                collected_at_ms: Some(5),
+                collection_source: Some("QR".to_string()),
+            },
+        ];
+        let counts = customer_counts(&batch, &spheres);
+        assert_eq!(counts.planned, 3);
+        assert_eq!(counts.registered, 2);
+        assert_eq!(counts.reporting, 1);
+        assert_eq!(counts.collected, 1);
+        assert_eq!(counts.deployed, None);
+        assert_eq!(counts.still_to_recover, None);
+    }
+
+    fn customer_payload() -> BatchIngestRequest {
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["batchId"] = json!("HEAP-1");
+        value["snapshots"][0]["nodeId"] = json!("SPH-1");
+        value["snapshots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("slotId");
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn demo_ingest_keeps_demo_batch_and_slot() {
+        let payload = v2_fixture();
+        validate_ingest(&payload, false).expect("demo fixture passes validation");
+        assert_eq!(payload.batch_id, BATCH_ID);
+        assert!(
+            payload
+                .snapshots
+                .iter()
+                .all(|snapshot| snapshot.slot_id.is_some())
+        );
+    }
+
+    #[test]
+    fn customer_ingest_allows_registered_hardware_without_demo_position() {
+        let payload = customer_payload();
+        validate_ingest(&payload, true).expect("customer payload passes validation");
+        assert!(payload.snapshots[0].slot_id.is_none());
+        assert!(unregistered_devices(&payload, &HashSet::from(["SPH-1".to_string()])).is_empty());
+        assert!(validate_ingest(&payload, false).is_err());
+    }
+
+    #[test]
+    fn customer_ingest_rejects_unregistered_hardware() {
+        let payload = customer_payload();
+        let missing = unregistered_devices(&payload, &HashSet::from(["SPH-OTHER".to_string()]));
+        assert_eq!(missing, vec!["SPH-1".to_string()]);
+    }
+
+    #[test]
+    fn customer_dedupe_key_is_batch_hardware_boot_and_sequence() {
+        let base = reading_dedupe_key("HEAP-1", "SPH-1", Some("boot-a"), 7);
+        assert_eq!(base, "HEAP-1:SPH-1:boot-a:7");
+        assert_eq!(base, dedupe_key("HEAP-1", "SPH-1", Some("boot-a"), 7));
+        assert_ne!(
+            base,
+            reading_dedupe_key("HEAP-1", "SPH-1", Some("boot-b"), 7)
+        );
+        assert_ne!(
+            base,
+            reading_dedupe_key("HEAP-1", "SPH-1", Some("boot-a"), 8)
+        );
+        assert_ne!(
+            base,
+            reading_dedupe_key("HEAP-1", "SPH-2", Some("boot-a"), 7)
+        );
+    }
+
+    #[test]
+    fn customer_reporting_count_requires_packet_time() {
+        let batch = CustomerBatchRecord {
+            id: "HEAP-1".to_string(),
+            tenant_id: None,
+            customer: "Customer".to_string(),
+            heap: "Heap".to_string(),
+            yard: "Yard".to_string(),
+            crop_mode: Mode::Copra,
+            weight_kg: None,
+            planned_spheres: 2,
+            created_at_ms: 1,
+        };
+        let mut spheres = vec![CustomerSphereRecord {
+            id: "HEAP-1:SPH-1".to_string(),
+            tenant_id: None,
+            batch_id: "HEAP-1".to_string(),
+            hardware_id: "SPH-1".to_string(),
+            label: None,
+            registered_at_ms: 2,
+            last_reporting_at_ms: None,
+            collected_at_ms: None,
+            collection_source: None,
+        }];
+        assert_eq!(customer_counts(&batch, &spheres).reporting, 0);
+        spheres[0].last_reporting_at_ms = Some(9);
+        assert_eq!(customer_counts(&batch, &spheres).reporting, 1);
+    }
+
+    #[test]
+    fn customer_batch_id_reserves_demo_id() {
+        assert_eq!(customer_batch_id("HEAP-1").as_deref(), Some("HEAP-1"));
+        assert!(customer_batch_id(BATCH_ID).is_none());
+    }
+
+    fn production_config() -> RuntimeConfig {
+        RuntimeConfig {
+            environment: RuntimeEnvironment::Production,
+            require_mongodb: true,
+            mongodb_uri: Some("mongodb://example.invalid:27017".to_string()),
+            mongodb_database: "safeheap".to_string(),
+            auth_store_mode: AuthStoreMode::MongoDb,
+            ingest_token: Some("gateway-secret".to_string()),
+            admin_token: None,
+            allow_shared_ingest_fallback: false,
+            demo_mutations_enabled: false,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_uri: None,
+            oidc_scopes: vec!["email".to_string(), "profile".to_string()],
+            allowed_origins: Vec::new(),
+            session_ttl_secs: 86_400,
+        }
+    }
+
+    fn test_state(
+        demo_mutations_enabled: bool,
+        ingest_token: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> AppState {
+        AppState {
+            seen: Arc::new(Mutex::new(HashSet::new())),
+            closed: Arc::new(Mutex::new(HashMap::new())),
+            heap: Arc::new(Mutex::new(HeapRuntime::default())),
+            persist_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state_path: Arc::new(
+                std::env::temp_dir()
+                    .join(format!("safeheap-router-test-{}.json", std::process::id())),
+            ),
+            mongo: None,
+            customer_store: CustomerStore::Memory(MemoryCustomerStore::default()),
+            environment: RuntimeEnvironment::Development,
+            ingest_token: ingest_token.map(str::to_string),
+            admin_token: admin_token.map(str::to_string),
+            allow_shared_ingest_fallback: false,
+            demo_mutations_enabled,
+            allowed_origins: Vec::new(),
+            session_ttl_secs: 86_400,
+            oidc: None,
+            auth_store: AuthStore::Memory(MemoryAuthStore::default()),
+        }
+    }
+
+    fn stored_customer_batch(id: &str, tenant_id: Option<&str>) -> CustomerBatchRecord {
+        CustomerBatchRecord {
+            id: id.to_string(),
+            tenant_id: tenant_id.map(|value| TenantId::parse(value).unwrap()),
+            customer: format!("Customer {id}"),
+            heap: format!("Heap {id}"),
+            yard: "Test yard".to_string(),
+            crop_mode: Mode::Copra,
+            weight_kg: None,
+            planned_spheres: 4,
+            created_at_ms: heap::now_ms(),
+        }
+    }
+
+    fn stored_customer_sphere(
+        batch_id: &str,
+        hardware_id: &str,
+        tenant_id: Option<&str>,
+    ) -> CustomerSphereRecord {
+        CustomerSphereRecord {
+            id: format!("{batch_id}:{hardware_id}"),
+            tenant_id: tenant_id.map(|value| TenantId::parse(value).unwrap()),
+            batch_id: batch_id.to_string(),
+            hardware_id: hardware_id.to_string(),
+            label: None,
+            registered_at_ms: heap::now_ms(),
+            last_reporting_at_ms: None,
+            collected_at_ms: None,
+            collection_source: None,
+        }
+    }
+
+    async fn route_status(app: &Router, method: Method, uri: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[derive(Clone)]
+    struct FakeCode {
+        verifier: String,
+        nonce: String,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum TokenFault {
+        None,
+        BadIssuer,
+        BadAudience,
+        Expired,
+        BadSignature,
+    }
+
+    #[derive(Clone)]
+    struct FakeOidc {
+        issuer: String,
+        client_id: String,
+        client_secret: String,
+        signing_secret: Vec<u8>,
+        codes: Arc<Mutex<HashMap<String, FakeCode>>>,
+        fault: Arc<Mutex<TokenFault>>,
+    }
+
+    #[derive(Deserialize)]
+    struct FakeTokenForm {
+        grant_type: String,
+        code: String,
+        code_verifier: String,
+        redirect_uri: String,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        client_secret: Option<String>,
+    }
+
+    async fn fake_discovery(State(provider): State<FakeOidc>) -> Json<Value> {
+        let metadata = CoreProviderMetadata::new(
+            IssuerUrl::new(provider.issuer.clone()).unwrap(),
+            AuthUrl::new(format!("{}/authorize", provider.issuer)).unwrap(),
+            JsonWebKeySetUrl::new(format!("{}/jwks", provider.issuer)).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::HmacSha256],
+            EmptyAdditionalProviderMetadata {},
+        )
+        .set_token_endpoint(Some(
+            TokenUrl::new(format!("{}/token", provider.issuer)).unwrap(),
+        ))
+        .set_scopes_supported(Some(vec![
+            Scope::new("openid".to_string()),
+            Scope::new("email".to_string()),
+        ]));
+        Json(serde_json::to_value(metadata).unwrap())
+    }
+
+    async fn fake_jwks() -> Json<Value> {
+        Json(json!({ "keys": [] }))
+    }
+
+    async fn fake_token(
+        State(provider): State<FakeOidc>,
+        Form(form): Form<FakeTokenForm>,
+    ) -> Result<Json<Value>, ApiError> {
+        if form.grant_type != "authorization_code"
+            || form.redirect_uri != format!("{}/api/auth/callback", provider.issuer)
+            || form
+                .client_id
+                .as_deref()
+                .is_some_and(|client_id| client_id != provider.client_id)
+            || form
+                .client_secret
+                .as_deref()
+                .is_some_and(|secret| secret != provider.client_secret)
+        {
+            return Err(error(StatusCode::BAD_REQUEST, "invalid token request"));
+        }
+        let code = provider
+            .codes
+            .lock()
+            .unwrap()
+            .remove(&form.code)
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid authorization code"))?;
+        if code.verifier != form.code_verifier {
+            return Err(error(StatusCode::BAD_REQUEST, "PKCE verification failed"));
+        }
+        let fault = *provider.fault.lock().unwrap();
+        let issuer = match fault {
+            TokenFault::BadIssuer => "https://issuer.invalid".to_string(),
+            _ => provider.issuer.clone(),
+        };
+        let audience = match fault {
+            TokenFault::BadAudience => "other-client".to_string(),
+            _ => provider.client_id.clone(),
+        };
+        let expiry = if fault == TokenFault::Expired {
+            Utc::now() - ChronoDuration::hours(1)
+        } else {
+            Utc::now() + ChronoDuration::minutes(10)
+        };
+        let signing_secret = if fault == TokenFault::BadSignature {
+            b"wrong-signing-secret".to_vec()
+        } else {
+            provider.signing_secret.clone()
+        };
+        let claims = IdTokenClaims::new(
+            IssuerUrl::new(issuer).unwrap(),
+            vec![Audience::new(audience)],
+            expiry,
+            Utc::now(),
+            StandardClaims::new(SubjectIdentifier::new("user-123".to_string())),
+            EmptyAdditionalClaims::default(),
+        )
+        .set_nonce(Some(Nonce::new(code.nonce)));
+        let id_token = CoreIdToken::new(
+            claims,
+            &CoreHmacKey::new(signing_secret),
+            CoreJwsSigningAlgorithm::HmacSha256,
+            None,
+            None,
+        )
+        .unwrap();
+        Ok(Json(json!({
+            "access_token": "fake-access-token",
+            "token_type": "Bearer",
+            "expires_in": 600,
+            "id_token": serde_json::to_value(id_token).unwrap()
+        })))
+    }
+
+    async fn spawn_fake_provider() -> (FakeOidc, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let provider = FakeOidc {
+            issuer: issuer.clone(),
+            client_id: "client-123".to_string(),
+            client_secret: "secret-123".to_string(),
+            signing_secret: b"secret-123".to_vec(),
+            codes: Arc::new(Mutex::new(HashMap::new())),
+            fault: Arc::new(Mutex::new(TokenFault::None)),
+        };
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(fake_discovery))
+            .route("/jwks", get(fake_jwks))
+            .route("/token", post(fake_token))
+            .with_state(provider.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (provider, issuer)
+    }
+
+    async fn oidc_test_state() -> (AppState, FakeOidc, String) {
+        let (provider, issuer) = spawn_fake_provider().await;
+        let redirect_uri = format!("{issuer}/api/auth/callback");
+        let mut state = test_state(false, None, None);
+        state.oidc = Some(
+            build_oidc_runtime(
+                &issuer,
+                &provider.client_id,
+                Some(&provider.client_secret),
+                &redirect_uri,
+                vec!["openid".to_string(), "email".to_string()],
+            )
+            .await
+            .unwrap(),
+        );
+        state.allowed_origins = vec![Url::parse(&issuer).unwrap().origin().ascii_serialization()];
+        (state, provider, issuer)
+    }
+
+    async fn auth_request(app: &Router, method: Method, uri: &str, headers: HeaderMap) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers.iter() {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        app.clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn response_cookie(response: &Response, name: &str) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|value| value.split(';').next())
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(key, value)| (key == name).then(|| value.to_string()))
+    }
+
+    struct StartedAuth {
+        state_value: String,
+        pending: PendingAuth,
+    }
+
+    async fn begin_login(app: &Router, state: &AppState) -> StartedAuth {
+        let response = auth_request(
+            app,
+            Method::GET,
+            "/api/auth/login?returnTo=/dashboard",
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let parsed = Url::parse(location).unwrap();
+        let state_value = parsed
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .unwrap();
+        assert!(parsed.query_pairs().any(|(key, _)| key == "code_challenge"));
+        let pending = state
+            .pending_auth_for_test(&state_value)
+            .await
+            .unwrap()
+            .unwrap();
+        StartedAuth {
+            state_value,
+            pending,
+        }
+    }
+
+    fn callback_uri(state_value: &str, code: &str) -> String {
+        let mut url = Url::parse("http://test/api/auth/callback").unwrap();
+        url.query_pairs_mut()
+            .append_pair("code", code)
+            .append_pair("state", state_value);
+        format!("{}?{}", url.path(), url.query().unwrap())
+    }
+
+    fn auth_headers(session: &str, csrf: &str, origin: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session}; {CSRF_COOKIE}={csrf}"))
+                .unwrap(),
+        );
+        headers.insert("x-csrf-token", HeaderValue::from_str(csrf).unwrap());
+        headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str("app.example.test").unwrap(),
+        );
+        headers
+    }
+
+    fn selected_tenant_headers(session: &str, csrf: &str, tenant_id: &str) -> HeaderMap {
+        let mut headers = auth_headers(session, csrf, "https://app.example.test");
+        headers.insert(
+            "x-safeheap-customer-id",
+            HeaderValue::from_str(tenant_id).unwrap(),
+        );
+        headers
+    }
+
+    async fn provisioned_test_identity(
+        tenants: &[&str],
+    ) -> (AppState, String, String, String, String) {
+        let mut state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let issuer = "https://issuer.test".to_string();
+        let oidc_sub = "user-123".to_string();
+        state.allowed_origins = vec!["https://app.example.test".to_string()];
+        for tenant in tenants {
+            state
+                .upsert_customer_membership(&CustomerMembership {
+                    issuer: issuer.clone(),
+                    oidc_sub: oidc_sub.clone(),
+                    customer_id: TenantId::parse(tenant).unwrap(),
+                    status: CustomerMembershipStatus::Active,
+                    created_at_ms: heap::now_ms(),
+                })
+                .await
+                .unwrap();
+        }
+        let (session, csrf) = state
+            .create_session(SessionIdentity {
+                oidc_sub: oidc_sub.clone(),
+                issuer: issuer.clone(),
+            })
+            .await
+            .unwrap();
+        (state, session, csrf, issuer, oidc_sub)
+    }
+
+    async fn customer_json_request(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        mut headers: HeaderMap,
+        body: Value,
+    ) -> Response {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers.iter() {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        app.clone()
+            .oneshot(
+                builder
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn production_configuration_fails_closed() {
+        let base = production_config();
+        assert!(base.validate().is_ok());
+        assert!(!base.allow_shared_ingest_fallback);
+
+        let mut config = base.clone();
+        config.allow_shared_ingest_fallback = true;
+        config.ingest_token = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("SAFEHEAP_ALLOW_SHARED_INGEST_FALLBACK")
+        );
+
+        let mut config = base.clone();
+        config.auth_store_mode = AuthStoreMode::Memory;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("SAFEHEAP_AUTH_STORE=memory")
+        );
+
+        let mut config = base.clone();
+        config.require_mongodb = false;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("SAFEHEAP_REQUIRE_MONGODB")
+        );
+
+        let mut config = base.clone();
+        config.mongodb_uri = None;
+        assert!(config.validate().unwrap_err().contains("MONGODB_URI"));
+
+        let mut config = base;
+        config.ingest_token = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("SAFEHEAP_INGEST_TOKEN")
+        );
+    }
+
+    #[test]
+    fn environment_and_demo_defaults_are_explicit() {
+        assert_eq!(
+            parse_environment(None).unwrap(),
+            RuntimeEnvironment::Development
+        );
+        assert_eq!(
+            parse_environment(Some("PRODUCTION")).unwrap(),
+            RuntimeEnvironment::Production
+        );
+        assert!(parse_environment(Some("staging")).is_err());
+        assert!(demo_mutations_enabled(RuntimeEnvironment::Development, None).unwrap());
+        assert!(!demo_mutations_enabled(RuntimeEnvironment::Production, None).unwrap());
+        assert!(demo_mutations_enabled(RuntimeEnvironment::Production, Some("TRUE")).unwrap());
+        assert!(!demo_mutations_enabled(RuntimeEnvironment::Development, Some("false")).unwrap());
+        assert!(demo_mutations_enabled(RuntimeEnvironment::Development, Some("maybe")).is_err());
+
+        let local = RuntimeConfig {
+            environment: RuntimeEnvironment::Development,
+            require_mongodb: false,
+            mongodb_uri: None,
+            mongodb_database: "safeheap".to_string(),
+            auth_store_mode: AuthStoreMode::Memory,
+            ingest_token: None,
+            admin_token: None,
+            allow_shared_ingest_fallback: false,
+            demo_mutations_enabled: true,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_uri: None,
+            oidc_scopes: vec!["email".to_string(), "profile".to_string()],
+            allowed_origins: Vec::new(),
+            session_ttl_secs: 86_400,
+        };
+        assert!(local.validate().is_ok());
+
+        assert_eq!(
+            parse_auth_store_mode(
+                None,
+                Some("mongodb://host"),
+                RuntimeEnvironment::Development
+            )
+            .unwrap(),
+            AuthStoreMode::MongoDb
+        );
+        assert_eq!(
+            parse_auth_store_mode(None, None, RuntimeEnvironment::Development).unwrap(),
+            AuthStoreMode::Memory
+        );
+        assert_eq!(
+            parse_auth_store_mode(None, None, RuntimeEnvironment::Production).unwrap(),
+            AuthStoreMode::MongoDb
+        );
+        assert_eq!(
+            parse_auth_store_mode(Some("memory"), None, RuntimeEnvironment::Development).unwrap(),
+            AuthStoreMode::Memory
+        );
+        assert!(
+            parse_auth_store_mode(Some("sqlite"), None, RuntimeEnvironment::Development).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn production_startup_rejects_missing_required_config() {
+        let mut config = production_config();
+        config.ingest_token = None;
+        let err = match AppState::new(config).await {
+            Ok(_) => panic!("startup must fail without SAFEHEAP_INGEST_TOKEN"),
+            Err(err) => err,
+        };
+        assert!(err.contains("SAFEHEAP_INGEST_TOKEN"));
+
+        let mut config = production_config();
+        config.mongodb_uri = None;
+        let err = match AppState::new(config).await {
+            Ok(_) => panic!("startup must fail without MONGODB_URI"),
+            Err(err) => err,
+        };
+        assert!(err.contains("MONGODB_URI"));
+    }
+
+    #[test]
+    fn state_authorization_uses_startup_configuration() {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let mut ingest_headers = HeaderMap::new();
+        ingest_headers.insert(
+            "x-safeheap-token",
+            HeaderValue::from_static("gateway-secret"),
+        );
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            "x-safeheap-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        assert!(state.ingest_authorized(&ingest_headers));
+        assert!(!state.ingest_authorized(&HeaderMap::new()));
+        assert!(state.admin_authorized(&admin_headers));
+        assert!(!state.admin_authorized(&HeaderMap::new()));
+
+        let local = test_state(true, None, None);
+        assert!(local.ingest_authorized(&HeaderMap::new()));
+        assert!(!local.admin_authorized(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn production_router_disables_demo_mutation_routes() {
+        let app = Router::new().nest(
+            "/api",
+            api_router(test_state(false, Some("gateway-secret"), None)),
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/heap/demo/risk").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/batches/POLLACHI-2026-11-B04/close").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/heap/nodes/A1-1/rake").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/customer/batches").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn development_router_keeps_demo_mutation_routes() {
+        let app = Router::new().nest("/api", api_router(test_state(true, None, None)));
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/heap/demo/risk").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/batches/POLLACHI-2026-11-B04/close").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/heap/nodes/A1-1/rake").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_routes_require_session_and_active_membership() {
+        let no_session = Router::new().nest(
+            "/api",
+            api_router(test_state(
+                false,
+                Some("gateway-secret"),
+                Some("admin-secret"),
+            )),
+        );
+        assert_eq!(
+            route_status(&no_session, Method::GET, "/api/customer/batches").await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (state, session, csrf, _, _) = provisioned_test_identity(&[]).await;
+        let app = Router::new().nest("/api", api_router(state));
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches",
+                auth_headers(&session, &csrf, "https://app.example.test"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+            "authenticated identities without membership must be denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_tenant_selection_requires_active_membership() {
+        let (state, session, csrf, _, _) =
+            provisioned_test_identity(&["customer-a", "customer-b"]).await;
+        let app = Router::new().nest("/api", api_router(state));
+
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches",
+                auth_headers(&session, &csrf, "https://app.example.test"),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST,
+            "a user with multiple memberships must select one"
+        );
+
+        let mut conflicting = selected_tenant_headers(&session, &csrf, "customer-a");
+        conflicting.insert(
+            "x-safeheap-tenant-id",
+            HeaderValue::from_static("customer-b"),
+        );
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/customer/batches", conflicting)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "conflicting tenant selectors must be rejected"
+        );
+
+        let mut duplicate = selected_tenant_headers(&session, &csrf, "customer-a");
+        duplicate.append(
+            "x-safeheap-customer-id",
+            HeaderValue::from_static("customer-b"),
+        );
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/customer/batches", duplicate)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "duplicate selectors must not be silently interpreted differently by proxies"
+        );
+
+        let forbidden = selected_tenant_headers(&session, &csrf, "customer-c");
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/customer/batches", forbidden)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let allowed = selected_tenant_headers(&session, &csrf, "customer-a");
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/customer/batches", allowed)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_batch_and_sphere_reads_are_tenant_scoped() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let store = state.customer_store().clone();
+        let tenant_a = TenantId::parse("customer-a").unwrap();
+        let tenant_b = TenantId::parse("customer-b").unwrap();
+        store
+            .create_customer_batch(
+                &tenant_a,
+                &stored_customer_batch("BATCH-A", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .create_customer_batch(
+                &tenant_b,
+                &stored_customer_batch("BATCH-B", Some("customer-b")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant_a,
+                &stored_customer_sphere("BATCH-A", "SPHERE-A", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant_b,
+                &stored_customer_sphere("BATCH-B", "SPHERE-B", Some("customer-b")),
+            )
+            .await
+            .unwrap();
+        if let CustomerStore::Memory(memory) = &store {
+            memory.data.lock().unwrap().batches.insert(
+                "LEGACY-BATCH".to_string(),
+                stored_customer_batch("LEGACY-BATCH", None),
+            );
+        }
+
+        let app = Router::new().nest("/api", api_router(state));
+        let headers = selected_tenant_headers(&session, &csrf, "customer-a");
+        let list = auth_request(&app, Method::GET, "/api/customer/batches", headers.clone()).await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let list = response_json(list).await;
+        assert_eq!(list["batches"].as_array().unwrap().len(), 1);
+        assert_eq!(list["batches"][0]["id"], "BATCH-A");
+        assert!(list["batches"][0].get("_id").is_none());
+
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches/BATCH-B",
+                headers.clone(),
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND,
+            "foreign tenant batches are indistinguishable from missing records"
+        );
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches/LEGACY-BATCH",
+                headers,
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND,
+            "unassigned legacy records must remain inaccessible"
+        );
+
+        let mut collect_headers = selected_tenant_headers(&session, &csrf, "customer-a");
+        collect_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let collect = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/BATCH-B/spheres/SPHERE-B/collect",
+            collect_headers,
+            json!({ "source": "MANUAL" }),
+        )
+        .await;
+        assert_eq!(collect.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn customer_mutations_require_csrf_and_assign_tenant_server_side() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let app = Router::new().nest("/api", api_router(state));
+        let batch_body = json!({
+            "batchId": "NEW-BATCH-A",
+            "customer": "Customer A",
+            "heap": "Heap A",
+            "yard": "Yard A",
+            "cropMode": "copra",
+            "plannedSpheres": 2
+        });
+
+        let mut no_csrf = auth_headers(&session, &csrf, "https://app.example.test");
+        no_csrf.insert(
+            "x-safeheap-customer-id",
+            HeaderValue::from_static("customer-a"),
+        );
+        no_csrf.remove("x-csrf-token");
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                no_csrf,
+                batch_body.clone(),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut forged_body = batch_body.clone();
+        forged_body["tenantId"] = json!("customer-b");
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                selected_tenant_headers(&session, &csrf, "customer-a"),
+                forged_body,
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "clients cannot supply a tenant assignment in the body"
+        );
+
+        let created = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches",
+            selected_tenant_headers(&session, &csrf, "customer-a"),
+            batch_body,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        assert_eq!(created["batch"]["id"], "NEW-BATCH-A");
+        assert!(created["batch"].get("_id").is_none());
+        assert_eq!(created["batch"]["tenantId"], "customer-a");
+
+        let mut forged_sphere = json!({ "hardwareId": "SPHERE-A" });
+        forged_sphere["tenantId"] = json!("customer-b");
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches/NEW-BATCH-A/spheres",
+                selected_tenant_headers(&session, &csrf, "customer-a"),
+                forged_sphere,
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let registered = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/NEW-BATCH-A/spheres",
+            selected_tenant_headers(&session, &csrf, "customer-a"),
+            json!({ "hardwareId": "SPHERE-A" }),
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let registered = response_json(registered).await;
+        assert_eq!(registered["sphere"]["id"], "NEW-BATCH-A:SPHERE-A");
+        assert!(registered["sphere"].get("_id").is_none());
+        assert_eq!(registered["sphere"]["tenantId"], "customer-a");
+    }
+
+    #[tokio::test]
+    async fn customer_ingest_derives_tenant_from_registered_batch_and_sphere() {
+        let state = test_state(false, Some("gateway-secret"), None);
+        let store = state.customer_store().clone();
+        let tenant_a = TenantId::parse("customer-a").unwrap();
+        let tenant_b = TenantId::parse("customer-b").unwrap();
+        store
+            .create_customer_batch(
+                &tenant_a,
+                &stored_customer_batch("INGEST-A", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .create_customer_batch(
+                &tenant_b,
+                &stored_customer_batch("INGEST-B", Some("customer-b")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant_a,
+                &stored_customer_sphere("INGEST-A", "SPHERE-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        store
+            .register_customer_sphere(
+                &tenant_b,
+                &stored_customer_sphere("INGEST-B", "SPHERE-1", Some("customer-b")),
+            )
+            .await
+            .unwrap();
+
+        let target = ingest_target(&state, "INGEST-A").await.unwrap();
+        match target {
+            IngestTarget::Customer {
+                tenant_id,
+                tenant_by_device,
+            } => {
+                assert_eq!(tenant_id, tenant_a);
+                assert_eq!(tenant_by_device.get("SPHERE-1"), Some(&tenant_a));
+            }
+            IngestTarget::Demo => panic!("customer batch must remain customer-scoped"),
+        }
+
+        let mut wire: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        wire["batchId"] = json!("INGEST-A");
+        wire["snapshots"][0]["nodeId"] = json!("SPHERE-1");
+        wire["tenantId"] = json!("customer-b");
+        let parsed: BatchIngestRequest = serde_json::from_value(wire).unwrap();
+        validate_ingest(&parsed, true).expect("customer packet remains valid");
+        assert!(unregistered_devices(&parsed, &HashSet::from(["SPHERE-1".to_string()])).is_empty());
+
+        let reported_at_ms = 1_800_000_000_000;
+        state
+            .customer_store()
+            .mark_reporting(
+                &tenant_a,
+                "INGEST-A",
+                &[("SPHERE-1".to_string(), reported_at_ms)],
+            )
+            .await
+            .unwrap();
+        let tenant_a_spheres = store.customer_spheres(&tenant_a, "INGEST-A").await.unwrap();
+        let tenant_b_spheres = store.customer_spheres(&tenant_b, "INGEST-B").await.unwrap();
+        assert_eq!(
+            tenant_a_spheres[0].last_reporting_at_ms,
+            Some(reported_at_ms)
+        );
+        assert_eq!(tenant_b_spheres[0].last_reporting_at_ms, None);
+
+        let legacy = stored_customer_batch("LEGACY-INGEST", None);
+        if let CustomerStore::Memory(memory) = &store {
+            memory
+                .data
+                .lock()
+                .unwrap()
+                .batches
+                .insert(legacy.id.clone(), legacy);
+        }
+        match ingest_target(&state, "LEGACY-INGEST").await {
+            Err((status, _)) => assert_eq!(status, StatusCode::FORBIDDEN),
+            Ok(_) => panic!("unassigned legacy batches must not accept customer ingest"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_login_is_optional() {
+        let app = Router::new().nest(
+            "/api",
+            api_router(test_state(false, Some("gateway-secret"), None)),
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/auth/login").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/auth/callback?code=x&state=y").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/auth/me").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn oidc_configuration_requires_complete_https_settings() {
+        let mut config = production_config();
+        config.oidc_client_id = Some("client-123".to_string());
+        assert!(config.validate().unwrap_err().contains("requires"));
+
+        let mut config = production_config();
+        config.oidc_issuer = Some("http://issuer.test".to_string());
+        config.oidc_client_id = Some("client-123".to_string());
+        config.oidc_redirect_uri = Some("http://app.test/api/auth/callback".to_string());
+        assert!(config.validate().unwrap_err().contains("HTTPS"));
+
+        let mut config = production_config();
+        config.oidc_issuer = Some("https://issuer.test".to_string());
+        config.oidc_client_id = Some("client-123".to_string());
+        config.oidc_redirect_uri = Some("https://app.test/api/auth/callback".to_string());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn safe_return_to_only_allows_relative_paths() {
+        assert_eq!(safe_return_to(Some("/dashboard".to_string())), "/dashboard");
+        assert_eq!(safe_return_to(None), "/");
+        assert_eq!(safe_return_to(Some("//evil.test".to_string())), "/");
+        assert_eq!(safe_return_to(Some("https://evil.test".to_string())), "/");
+        assert_eq!(safe_return_to(Some("/\\evil".to_string())), "/");
+    }
+
+    #[tokio::test]
+    async fn session_tokens_are_hashed_expired_and_revocable() {
+        let state = test_state(false, None, None);
+        let (session_token, _) = state
+            .create_session(SessionIdentity {
+                oidc_sub: "user-123".to_string(),
+                issuer: "https://issuer.test".to_string(),
+            })
+            .await
+            .unwrap();
+        let hash = hash_token(&session_token);
+        assert!(state.auth_session(&hash).await.unwrap().is_some());
+        match &state.auth_store {
+            AuthStore::Memory(store) => {
+                assert!(!store.sessions.lock().unwrap().contains_key(&session_token));
+            }
+            AuthStore::MongoDb => panic!("expected memory auth store"),
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_token}")).unwrap(),
+        );
+        assert_eq!(
+            state
+                .session_identity(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .oidc_sub,
+            "user-123"
+        );
+
+        state
+            .expire_session_for_test(&hash, heap::now_ms() - 1)
+            .await
+            .unwrap();
+        assert!(state.session_identity(&headers).await.unwrap().is_none());
+
+        let (second_session, _) = state
+            .create_session(SessionIdentity {
+                oidc_sub: "user-123".to_string(),
+                issuer: "https://issuer.test".to_string(),
+            })
+            .await
+            .unwrap();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={second_session}")).unwrap(),
+        );
+        assert!(state.session_identity(&headers).await.unwrap().is_some());
+        state.revoke_session(&headers).await.unwrap();
+        assert!(state.session_identity(&headers).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn csrf_requires_origin_cookie_and_header() {
+        let csrf = "csrf-token";
+        let allowed = vec!["https://app.example.test".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{CSRF_COOKIE}={csrf}")).unwrap(),
+        );
+        headers.insert("x-csrf-token", HeaderValue::from_str(csrf).unwrap());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.test"),
+        );
+        assert!(csrf_authorized_with(
+            &headers,
+            RuntimeEnvironment::Production,
+            &allowed
+        ));
+
+        headers.remove(header::ORIGIN);
+        assert!(!csrf_authorized_with(
+            &headers,
+            RuntimeEnvironment::Production,
+            &allowed
+        ));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.test"),
+        );
+        assert!(!csrf_authorized_with(
+            &headers,
+            RuntimeEnvironment::Production,
+            &allowed
+        ));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.test"),
+        );
+        headers.insert("x-csrf-token", HeaderValue::from_static("wrong"));
+        assert!(!csrf_authorized_with(
+            &headers,
+            RuntimeEnvironment::Production,
+            &allowed
+        ));
+    }
+
+    #[tokio::test]
+    async fn oidc_login_callback_me_and_logout_work_together() {
+        let (state, provider, issuer) = oidc_test_state().await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let started = begin_login(&app, &state).await;
+        provider.codes.lock().unwrap().insert(
+            "code-ok".to_string(),
+            FakeCode {
+                verifier: started.pending.pkce_verifier.clone(),
+                nonce: started.pending.nonce.clone(),
+            },
+        );
+
+        let response = auth_request(
+            &app,
+            Method::GET,
+            &callback_uri(&started.state_value, "code-ok"),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/dashboard");
+        let session = response_cookie(&response, SESSION_COOKIE).unwrap();
+        let csrf = response_cookie(&response, CSRF_COOKIE).unwrap();
+
+        let mut me_headers = HeaderMap::new();
+        me_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session}")).unwrap(),
+        );
+        let me = auth_request(&app, Method::GET, "/api/auth/me", me_headers.clone()).await;
+        assert_eq!(me.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(me.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["sub"], "user-123");
+        assert_eq!(body["tenantIds"], json!([]));
+
+        let logout = auth_request(
+            &app,
+            Method::POST,
+            "/api/auth/logout",
+            auth_headers(&session, &csrf, &issuer),
+        )
+        .await;
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/auth/me", me_headers)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_replayed_state() {
+        let (state, provider, _) = oidc_test_state().await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let started = begin_login(&app, &state).await;
+        provider.codes.lock().unwrap().insert(
+            "code-once".to_string(),
+            FakeCode {
+                verifier: started.pending.pkce_verifier.clone(),
+                nonce: started.pending.nonce.clone(),
+            },
+        );
+        let uri = callback_uri(&started.state_value, "code-once");
+        assert_eq!(
+            auth_request(&app, Method::GET, &uri, HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            auth_request(&app, Method::GET, &uri, HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_expired_pending_auth() {
+        let (state, provider, _) = oidc_test_state().await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let started = begin_login(&app, &state).await;
+        provider.codes.lock().unwrap().insert(
+            "code-expired-state".to_string(),
+            FakeCode {
+                verifier: started.pending.pkce_verifier.clone(),
+                nonce: started.pending.nonce.clone(),
+            },
+        );
+        state
+            .expire_pending_auth_for_test(&started.state_value, heap::now_ms() - 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                &callback_uri(&started.state_value, "code-expired-state"),
+                HeaderMap::new()
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(
+            state
+                .pending_auth_for_test(&started.state_value)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_pkce_failure() {
+        let (state, provider, _) = oidc_test_state().await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let started = begin_login(&app, &state).await;
+        provider.codes.lock().unwrap().insert(
+            "code-pkce".to_string(),
+            FakeCode {
+                verifier: "wrong-verifier".to_string(),
+                nonce: started.pending.nonce.clone(),
+            },
+        );
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                &callback_uri(&started.state_value, "code-pkce"),
+                HeaderMap::new()
+            )
+            .await
+            .status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_invalid_id_tokens() {
+        for fault in [
+            TokenFault::BadIssuer,
+            TokenFault::BadAudience,
+            TokenFault::Expired,
+            TokenFault::BadSignature,
+        ] {
+            let (state, provider, _) = oidc_test_state().await;
+            let app = Router::new().nest("/api", api_router(state.clone()));
+            let started = begin_login(&app, &state).await;
+            provider.codes.lock().unwrap().insert(
+                "code-invalid".to_string(),
+                FakeCode {
+                    verifier: started.pending.pkce_verifier.clone(),
+                    nonce: started.pending.nonce.clone(),
+                },
+            );
+            *provider.fault.lock().unwrap() = fault;
+            assert_eq!(
+                auth_request(
+                    &app,
+                    Method::GET,
+                    &callback_uri(&started.state_value, "code-invalid"),
+                    HeaderMap::new()
+                )
+                .await
+                .status(),
+                StatusCode::BAD_GATEWAY
+            );
+        }
+    }
+
+    fn dedicated_test_mongo_uri() -> Option<String> {
+        let uri = env_non_empty("SAFEHEAP_TEST_MONGODB_URI")?;
+        assert!(
+            !uri.starts_with("mongodb+srv://"),
+            "SAFEHEAP_TEST_MONGODB_URI must be a dedicated non-Atlas test URI"
+        );
+        assert!(
+            !uri.contains("mongodb.net"),
+            "SAFEHEAP_TEST_MONGODB_URI must not point at Atlas"
+        );
+        if let Some(live) = env_non_empty("MONGODB_URI") {
+            assert_ne!(
+                uri, live,
+                "SAFEHEAP_TEST_MONGODB_URI must not reuse the live MONGODB_URI"
+            );
+        }
+        Some(uri)
+    }
+
+    fn mongo_test_config(uri: &str, database: &str) -> RuntimeConfig {
+        RuntimeConfig {
+            environment: RuntimeEnvironment::Development,
+            require_mongodb: true,
+            mongodb_uri: Some(uri.to_string()),
+            mongodb_database: database.to_string(),
+            auth_store_mode: AuthStoreMode::MongoDb,
+            ingest_token: None,
+            admin_token: None,
+            allow_shared_ingest_fallback: false,
+            demo_mutations_enabled: true,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_uri: None,
+            oidc_scopes: vec!["email".to_string(), "profile".to_string()],
+            allowed_origins: Vec::new(),
+            session_ttl_secs: 86_400,
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_auth_storage_persists_sessions_and_state_across_app_states() {
+        let Some(uri) = dedicated_test_mongo_uri() else {
+            return;
+        };
+        let database = format!(
+            "safeheap_auth_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let config = mongo_test_config(&uri, &database);
+        let first = AppState::new(config.clone())
+            .await
+            .expect("dedicated MongoDB test storage must be reachable");
+        let second = AppState::new(config)
+            .await
+            .expect("dedicated MongoDB test storage must be reachable");
+
+        let (session_token, _) = first
+            .create_session(SessionIdentity {
+                oidc_sub: "user-123".to_string(),
+                issuer: "https://issuer.test".to_string(),
+            })
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_token}")).unwrap(),
+        );
+        assert_eq!(
+            second
+                .session_identity(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .oidc_sub,
+            "user-123"
+        );
+        second.revoke_session(&headers).await.unwrap();
+        assert!(first.session_identity(&headers).await.unwrap().is_none());
+
+        let now = heap::now_ms();
+        let pending = PendingAuth {
+            nonce: "nonce-once".to_string(),
+            pkce_verifier: "verifier-once".to_string(),
+            return_to: "/dashboard".to_string(),
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+        };
+        first
+            .store_pending_auth("state-once", &pending)
+            .await
+            .unwrap();
+        let consumed = second
+            .consume_pending_auth("state-once")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(consumed.nonce, "nonce-once");
+        assert!(
+            first
+                .consume_pending_auth("state-once")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        first
+            .mongo
+            .as_ref()
+            .unwrap()
+            .drop_database_for_test()
+            .await
+            .expect("dedicated MongoDB test database cleanup must succeed");
+    }
+
+    fn customer_ingest_body(batch_id: &str, hub_id: &str, hardware_id: &str, seq: u64) -> Value {
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["batchId"] = json!(batch_id);
+        value["hubId"] = json!(hub_id);
+        value["snapshots"][0]["nodeId"] = json!(hardware_id);
+        value["snapshots"][0]["seq"] = json!(seq);
+        value["snapshots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("slotId");
+        value
+    }
+
+    fn gateway_headers(credential: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-safeheap-gateway-token",
+            HeaderValue::from_str(credential).unwrap(),
+        );
+        headers
+    }
+
+    fn shared_ingest_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-safeheap-token", HeaderValue::from_str(token).unwrap());
+        headers
+    }
+
+    fn admin_token_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-safeheap-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        headers
+    }
+
+    async fn seeded_gateway_state(
+        gateway_tenant: &str,
+        batch_tenant: &str,
+        sphere_tenant: &str,
+    ) -> (AppState, String) {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let batch_tenant_id = TenantId::parse(batch_tenant).unwrap();
+        state
+            .customer_store()
+            .create_customer_batch(
+                &batch_tenant_id,
+                &stored_customer_batch("HEAP-1", Some(batch_tenant)),
+            )
+            .await
+            .unwrap();
+        let sphere_tenant_id = TenantId::parse(sphere_tenant).unwrap();
+        state
+            .customer_store()
+            .register_customer_sphere(
+                &sphere_tenant_id,
+                &stored_customer_sphere("HEAP-1", "SPH-1", Some(sphere_tenant)),
+            )
+            .await
+            .unwrap();
+        let gateway_tenant_id = TenantId::parse(gateway_tenant).unwrap();
+        let credential = random_token();
+        let gateway = CustomerGatewayRecord {
+            id: "FIXTURE-HUB-01".to_string(),
+            tenant_id: gateway_tenant_id.clone(),
+            hub_id: "FIXTURE-HUB-01".to_string(),
+            token_hash: hash_token(&credential),
+            status: GatewayStatus::Active,
+            created_at_ms: heap::now_ms(),
+            revoked_at_ms: None,
+        };
+        state
+            .customer_store()
+            .enroll_customer_gateway(&gateway_tenant_id, &gateway)
+            .await
+            .unwrap();
+        (state, credential)
+    }
+
+    #[tokio::test]
+    async fn customer_ingest_requires_enrolled_gateway_credential() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state));
+
+        let mut body = customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7);
+        body["tenantId"] = json!("customer-b");
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            HeaderMap::new(),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers("not-the-credential"),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = response_json(response).await;
+        assert_eq!(body["accepted"], 1);
+        assert_eq!(body["duplicates"], 0);
+        assert_eq!(body["stored"], 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_gateway_credential_is_rejected() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        state
+            .customer_store()
+            .revoke_customer_gateway(
+                &TenantId::parse("customer-a").unwrap(),
+                "FIXTURE-HUB-01",
+                heap::now_ms(),
+            )
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn gateway_hub_must_match_packet_hub() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "OTHER-HUB", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn gateway_tenant_must_match_batch_tenant() {
+        let (state, credential) =
+            seeded_gateway_state("customer-b", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sphere_tenant_must_match_batch_tenant() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-b").await;
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn duplicate_customer_packets_are_still_deduplicated() {
+        let (state, credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let app = Router::new().nest("/api", api_router(state));
+        let body = customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let first = response_json(response).await;
+        assert_eq!(first["accepted"], 1);
+        assert_eq!(first["duplicates"], 0);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let second = response_json(response).await;
+        assert_eq!(second["accepted"], 0);
+        assert_eq!(second["duplicates"], 1);
+    }
+
+    #[tokio::test]
+    async fn demo_ingest_still_uses_shared_ingest_token() {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            serde_json::from_str(V2_FIXTURE).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = response_json(response).await;
+        assert_eq!(body["batchId"], BATCH_ID);
+        assert_eq!(body["accepted"], 1);
+    }
+
+    #[tokio::test]
+    async fn shared_ingest_fallback_is_opt_in() {
+        let (mut state, _) = seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        state.allow_shared_ingest_fallback = true;
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            customer_ingest_body("HEAP-1", "FIXTURE-HUB-01", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn admin_gateway_enrollment_and_revocation_return_no_stored_secret() {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let tenant_id = TenantId::parse("customer-a").unwrap();
+        state
+            .customer_store()
+            .create_customer_batch(
+                &tenant_id,
+                &stored_customer_batch("HEAP-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        state
+            .customer_store()
+            .register_customer_sphere(
+                &tenant_id,
+                &stored_customer_sphere("HEAP-1", "SPH-1", Some("customer-a")),
+            )
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let enroll_body = json!({ "tenantId": "customer-a", "hubId": "ADMIN-HUB" });
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/admin/gateways",
+            HeaderMap::new(),
+            enroll_body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/admin/gateways",
+            admin_token_headers(),
+            enroll_body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let enrolled = response_json(response).await;
+        let credential = enrolled["credential"].as_str().unwrap().to_string();
+        assert_eq!(credential.len(), 64);
+        assert_eq!(enrolled["gateway"]["status"], "active");
+        assert_eq!(enrolled["gateway"]["id"], "ADMIN-HUB");
+        assert!(enrolled["gateway"].get("_id").is_none());
+        assert!(enrolled["gateway"]["tokenHash"].is_null());
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "ADMIN-HUB", "SPH-1", 7),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/admin/gateways/revoke",
+            admin_token_headers(),
+            json!({ "tenantId": "customer-a", "hubId": "ADMIN-HUB" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let revoked = response_json(response).await;
+        assert_eq!(revoked["gateway"]["status"], "revoked");
+        assert!(revoked["gateway"]["tokenHash"].is_null());
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(&credential),
+            customer_ingest_body("HEAP-1", "ADMIN-HUB", "SPH-1", 8),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/admin/gateways",
+            admin_token_headers(),
+            json!({ "tenantId": "customer-a", "hubId": "ADMIN-HUB" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let reenrolled = response_json(response).await;
+        let replacement_credential = reenrolled["credential"].as_str().unwrap();
+        assert_ne!(replacement_credential, credential);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            gateway_headers(replacement_credential),
+            customer_ingest_body("HEAP-1", "ADMIN-HUB", "SPH-1", 8),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
 }
 
 async fn close_batch(
@@ -681,6 +5330,49 @@ fn spawn_realert_watchdog(state: AppState) {
     });
 }
 
+fn api_router(state: AppState) -> Router {
+    let mut api = Router::new()
+        .route("/health", get(health))
+        .route("/auth/login", get(auth_login))
+        .route("/auth/callback", get(auth_callback))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/me", get(auth_me))
+        .route("/admin/memberships", post(provision_customer_membership))
+        .route("/admin/memberships/lookup", get(list_customer_memberships))
+        .route("/admin/gateways", post(enroll_customer_gateway))
+        .route("/admin/gateways/revoke", post(revoke_customer_gateway))
+        .route(
+            "/admin/tenant-migration-report",
+            get(tenant_migration_report),
+        )
+        .route("/batches/{id}", get(get_batch))
+        .route("/ingest", post(ingest))
+        .route(
+            "/customer/batches",
+            get(list_customer_batches).post(create_customer_batch),
+        )
+        .route("/customer/batches/{id}", get(get_customer_batch))
+        .route(
+            "/customer/batches/{id}/spheres",
+            post(register_customer_sphere),
+        )
+        .route(
+            "/customer/batches/{id}/spheres/{hardwareId}/collect",
+            post(collect_customer_sphere),
+        );
+
+    if state.demo_mutations_enabled {
+        api = api
+            .route("/batches/{id}/close", post(close_batch))
+            .route("/heap/nodes/{id}/rake", post(rake_node))
+            .route("/heap/nodes/{id}/ping", post(ping_node))
+            .route("/heap/nodes/{id}/collect", post(collect_node))
+            .route("/heap/demo/{action}", post(demo_action));
+    }
+
+    api.with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -688,26 +5380,34 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let state = match AppState::new().await {
+    let config = match RuntimeConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            tracing::error!(error = %err, "SafeHeap configuration is invalid");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!(
+        environment = config.environment.as_str(),
+        demo_mutations = config.demo_mutations_enabled,
+        auth_store = config.auth_store_mode.as_str(),
+        "loaded SafeHeap configuration"
+    );
+    let state = match AppState::new(config).await {
         Ok(state) => state,
         Err(err) => {
             tracing::error!(error = %err, "SafeHeap startup failed");
-            return;
+            std::process::exit(1);
         }
     };
     spawn_realert_watchdog(state.clone());
 
-    let api = Router::new()
-        .route("/health", get(health))
-        .route("/batches/{id}", get(get_batch))
-        .route("/batches/{id}/close", post(close_batch))
-        .route("/ingest", post(ingest))
-        .route("/heap/nodes/{id}/rake", post(rake_node))
-        .route("/heap/nodes/{id}/ping", post(ping_node))
-        .route("/heap/nodes/{id}/collect", post(collect_node))
-        .route("/heap/demo/{action}", post(demo_action))
-        .with_state(state);
-
+    let allowed_origins = state
+        .allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect::<Vec<_>>();
+    let api = api_router(state.clone());
     let mut app = Router::new().nest("/api", api);
 
     if let Some(dir) = static_dir() {
@@ -722,25 +5422,21 @@ async fn main() {
 
     // Same-origin hosting works without CORS. For a separate Vercel frontend,
     // allow only its exact origin(s), supplied as comma-separated values.
-    let allowed_origins = std::env::var("SAFEHEAP_ALLOWED_ORIGINS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|origin| !origin.is_empty())
-        .filter_map(|origin| match origin.parse::<HeaderValue>() {
-            Ok(value) => Some(value),
-            Err(err) => {
-                tracing::warn!(origin, error = %err, "ignoring invalid CORS origin");
-                None
-            }
-        })
-        .collect::<Vec<_>>();
     let app = app
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(allowed_origins))
+                .allow_credentials(true)
                 .allow_methods([Method::GET, Method::POST])
-                .allow_headers([header::CONTENT_TYPE]),
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    HeaderName::from_static("x-safeheap-token"),
+                    HeaderName::from_static("x-safeheap-gateway-token"),
+                    HeaderName::from_static("x-safeheap-admin-token"),
+                    HeaderName::from_static("x-safeheap-customer-id"),
+                    HeaderName::from_static("x-safeheap-tenant-id"),
+                    HeaderName::from_static("x-csrf-token"),
+                ]),
         )
         .layer(TraceLayer::new_for_http());
 

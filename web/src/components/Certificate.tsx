@@ -73,7 +73,7 @@ export default function Certificate({ batch, zones, nodes, mode, risk, onClose }
             <tbody>
               {reportedNodes.map((node) => {
                 const zone = zones.find((item) => item.id === node.zone);
-                const status = node.telemetry?.moistureWetBasisPct == null
+                const status = node.riskLevel === "UNKNOWN" || node.telemetry?.moistureWetBasisPct == null
                   ? "Awaiting moisture"
                   : node.riskLevel === "CRITICAL"
                     ? "Prototype critical line"

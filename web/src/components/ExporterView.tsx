@@ -130,7 +130,7 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
                 const zone = zones.find((item) => item.id === node.zone);
                 const telemetry = node.telemetry;
                 const hasMoisture = telemetry?.moistureWetBasisPct != null;
-                const status: Status = !hasMoisture ? "WATCH" : node.riskLevel === "CRITICAL" ? "RED" : node.riskLevel === "RISK" ? "WATCH" : "GREEN";
+                const status: Status = node.riskLevel === "UNKNOWN" || !hasMoisture ? "WATCH" : node.riskLevel === "CRITICAL" ? "RED" : node.riskLevel === "RISK" ? "WATCH" : "GREEN";
                 return (
                   <tr key={node.id}>
                     <td>

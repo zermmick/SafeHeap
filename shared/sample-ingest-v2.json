@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "batchId": "POLLACHI-2026-11-B04",
+  "hubId": "FIXTURE-HUB-01",
+  "hubBootId": "hub-boot-fixture-1",
+  "yardId": "Pollachi Demo Yard",
+  "gateway": {
+    "receivedAtEpochMs": 1764057600000,
+    "firmwareVersion": "fixture-only",
+    "wifiOnline": true,
+    "storageHealthy": true,
+    "queueDepth": 0
+  },
+  "snapshots": [
+    {
+      "nodeId": "DEV-A1-1",
+      "slotId": "A1-1",
+      "seq": 7,
+      "hardwareId": "DEV-A1-1",
+      "bootId": "sphere-a1-boot-1",
+      "sht4xTempC": 34.8,
+      "humidityPct": 61.2,
+      "moistureWetBasisPct": 11.4,
+      "waterActivity": 0.68,
+      "batteryV": 3.91,
+      "rssiDbm": -62,
+      "firmwareVersion": "fixture-only",
+      "calibrationId": "FIXTURE_ONLY",
+      "calculationVersion": "v2-test",
+      "capturedAtEpochMs": 1764057595000,
+      "timestampQuality": "SYNCED",
+      "qualityFlags": ["SHT4X_OK"],
+      "riskLevel": "RISK",
+      "edgeRiskIndex": 62
+    }
+  ]
+}

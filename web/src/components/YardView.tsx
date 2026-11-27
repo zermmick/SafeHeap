@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import {
   thresholds,
+  type BatchCounts,
   type BatchMeta,
   type CollectionSource,
   type CollectionSummary,
+  type GatewayState,
   type MeshGeometry,
   type Mode,
   type SphereNode,
@@ -21,6 +23,8 @@ interface Props {
   nodes: SphereNode[];
   totem: TotemCommand;
   collection: CollectionSummary;
+  counts: BatchCounts;
+  gateway: GatewayState;
   mesh: MeshGeometry;
   updatedAt: number | null;
   mode: Mode;
@@ -114,6 +118,8 @@ export default function YardView({
   nodes,
   totem,
   collection,
+  counts,
+  gateway,
   mesh,
   updatedAt,
   mode,
@@ -352,7 +358,39 @@ export default function YardView({
               </div>
               <div>
                 <dt>Hardware ID</dt>
-                <dd>{telemetry?.hardwareId ?? "Not reported"}</dd>
+                <dd>{activeNode.deviceId ?? telemetry?.hardwareId ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Boot · sequence</dt>
+                <dd>{activeNode.bootId ?? "—"} · {activeNode.seq ?? "—"}</dd>
+              </div>
+              <div>
+                <dt>Captured</dt>
+                <dd>{timeSince(activeNode.capturedAtMs)}</dd>
+              </div>
+              <div>
+                <dt>Received by hub</dt>
+                <dd>{timeSince(activeNode.receivedAtMs)}</dd>
+              </div>
+              <div>
+                <dt>Timestamp quality</dt>
+                <dd>{activeNode.timestampQuality ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Risk source</dt>
+                <dd>{activeNode.riskSource === "hub" ? "Hub decision" : activeNode.riskSource === "legacy" ? "Server derived" : "Unknown"}</dd>
+              </div>
+              <div>
+                <dt>Quality flags</dt>
+                <dd>{activeNode.qualityFlags.length ? activeNode.qualityFlags.join(", ") : "None"}</dd>
+              </div>
+              <div>
+                <dt>Calculation version</dt>
+                <dd>{activeNode.calculationVersion ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Water activity</dt>
+                <dd>{telemetry?.waterActivity != null ? telemetry.waterActivity.toFixed(2) : "Not reported"}</dd>
               </div>
               <div>
                 <dt>Moisture</dt>
@@ -490,26 +528,44 @@ export default function YardView({
           <section className="panel gateway" aria-label="Gateway status">
             <div className="panel-head compact">
               <h2>Edge gateway</h2>
-              <span className={reported ? "online" : "muted"}>
-                <i className={`status-dot ${reported ? "GREEN" : "WATCH"}`} /> {reported ? "Data received" : "Awaiting hub"}
+              <span className={gateway.receivedAtMs ? "online" : "muted"}>
+                <i className={`status-dot ${gateway.receivedAtMs ? "GREEN" : "WATCH"}`} />{" "}
+                {gateway.receivedAtMs ? "Upload received" : "Awaiting hub"}
               </span>
             </div>
             <dl className="gateway-grid">
               <div>
-                <dt>Spheres</dt>
-                <dd>{collection.detected} / {collection.expected}</dd>
+                <dt>Reporting</dt>
+                <dd>{counts.reporting} / {counts.planned}</dd>
               </div>
               <div>
-                <dt>Last packet</dt>
-                <dd>{timeSince(nodes.reduce<number | null>((latest, node) => node.lastSeenMs === null ? latest : Math.max(latest ?? 0, node.lastSeenMs), null))}</dd>
+                <dt>Last upload</dt>
+                <dd>{timeSince(gateway.receivedAtMs)}</dd>
+              </div>
+              <div>
+                <dt>Hub</dt>
+                <dd>{gateway.hubId ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Queue</dt>
+                <dd>{gateway.queueDepth ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Wi-Fi · storage</dt>
+                <dd>{gateway.wifiOnline == null ? "Not reported" : gateway.wifiOnline ? "online" : "offline"} ·{" "}
+                  {gateway.storageHealthy == null ? "Not reported" : gateway.storageHealthy ? "healthy" : "unhealthy"}</dd>
+              </div>
+              <div>
+                <dt>Assigned · deployed</dt>
+                <dd>{counts.assigned ?? "—"} · {counts.deployed ?? "—"}</dd>
+              </div>
+              <div>
+                <dt>Still to recover</dt>
+                <dd>{counts.stillToRecover ?? "Not recorded"}</dd>
               </div>
               <div>
                 <dt>Radio</dt>
                 <dd>ESP-NOW · planned</dd>
-              </div>
-              <div>
-                <dt>Log</dt>
-                <dd>Hub log not connected</dd>
               </div>
             </dl>
             <button className="btn btn-ghost full" onClick={onOpenExporter}>
