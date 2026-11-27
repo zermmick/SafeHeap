@@ -2,7 +2,8 @@ import bands from "../../shared/thresholds.json";
 
 export type Mode = "copra" | "peat";
 export type Status = "GREEN" | "WATCH" | "RED";
-export type RiskLevel = "NORMAL" | "RISK" | "CRITICAL";
+export type RiskLevel = "UNKNOWN" | "NORMAL" | "RISK" | "CRITICAL";
+export type RiskSource = "unknown" | "legacy" | "hub";
 export type NodeLayer = "SURFACE" | "MID" | "BOTTOM";
 export type TotemColor = "GREEN" | "ORANGE" | "RED";
 export type CollectionSource = "QR" | "NFC" | "GATEWAY" | "DEMO" | "MANUAL";
@@ -33,6 +34,7 @@ export interface MeshGeometry {
 
 export interface SensorTelemetry {
   hardwareId: string | null;
+  bootId: string | null;
   temperatureC: number | null;
   humidityPct: number | null;
   moistureWetBasisPct: number | null;
@@ -45,6 +47,12 @@ export interface SensorTelemetry {
   firmwareVersion: string | null;
   calibrationId: string | null;
   timestampEpoch: number | null;
+  capturedAtEpochMs: number | null;
+  timestampQuality: string | null;
+  qualityFlags: string[];
+  waterActivity: number | null;
+  calculationVersion: string | null;
+  riskLevel: RiskLevel | null;
   edgeRiskIndex: number | null;
   clockHoursRemaining: number | null;
   statusColor: string | null;
@@ -69,6 +77,15 @@ export interface SphereNode {
   temperature: number | null;
   telemetry?: SensorTelemetry | null;
   riskLevel: RiskLevel;
+  riskSource: RiskSource;
+  deviceId: string | null;
+  bootId: string | null;
+  seq: number | null;
+  capturedAtMs: number | null;
+  receivedAtMs: number | null;
+  timestampQuality: string | null;
+  qualityFlags: string[];
+  calculationVersion: string | null;
   simulated: boolean;
   raked: boolean;
   rakedAtMs: number | null;
@@ -88,6 +105,26 @@ export interface CollectionSummary {
   collectedNodes: string[];
 }
 
+/** Operational lifecycle counts. Null means the stage has no recorded data. */
+export interface BatchCounts {
+  planned: number;
+  assigned: number | null;
+  deployed: number | null;
+  reporting: number;
+  collected: number;
+  stillToRecover: number | null;
+}
+
+export interface GatewayState {
+  hubId: string | null;
+  hubBootId: string | null;
+  receivedAtMs: number | null;
+  firmwareVersion: string | null;
+  wifiOnline: boolean | null;
+  storageHealthy: boolean | null;
+  queueDepth: number | null;
+}
+
 export interface TotemCommand {
   color: TotemColor;
   alertActive: boolean;
@@ -95,6 +132,37 @@ export interface TotemCommand {
   realertSecs: number;
   autoRealert: boolean;
   serverNowMs: number;
+}
+
+export interface CustomerBatchRecord {
+  id: string;
+  customer: string;
+  heap: string;
+  yard: string;
+  cropMode: Mode;
+  weightKg: number | null;
+  plannedSpheres: number;
+  createdAtMs: number;
+}
+
+export interface CustomerSphereRecord {
+  id: string;
+  batchId: string;
+  hardwareId: string;
+  label: string | null;
+  registeredAtMs: number;
+  lastReportingAtMs: number | null;
+  collectedAtMs: number | null;
+  collectionSource: string | null;
+}
+
+export interface CustomerBatchCounts {
+  planned: number;
+  registered: number;
+  deployed: number | null;
+  reporting: number;
+  collected: number;
+  stillToRecover: number | null;
 }
 
 export interface Point {

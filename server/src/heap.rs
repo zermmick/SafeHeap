@@ -24,12 +24,23 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RiskLevel {
+    Unknown,
     Normal,
     Risk,
     Critical,
+}
+
+/// Where a risk value came from. The hub is authoritative; the server only
+/// derives a value for legacy v1 uploads that have no hub decision.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskSource {
+    Unknown,
+    Legacy,
+    Hub,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -77,6 +88,15 @@ pub struct SphereNode {
     pub temperature: Option<f64>,
     pub telemetry: Option<SensorTelemetry>,
     pub risk_level: RiskLevel,
+    pub risk_source: RiskSource,
+    pub device_id: Option<String>,
+    pub boot_id: Option<String>,
+    pub seq: Option<u64>,
+    pub captured_at_ms: Option<i64>,
+    pub received_at_ms: Option<i64>,
+    pub timestamp_quality: Option<String>,
+    pub quality_flags: Vec<String>,
+    pub calculation_version: Option<String>,
     pub simulated: bool,
     pub raked: bool,
     pub raked_at_ms: Option<i64>,
@@ -244,8 +264,10 @@ pub struct RakeInfo {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SensorTelemetry {
-    #[serde(alias = "hardware_id", alias = "device_id")]
+    #[serde(alias = "hardware_id", alias = "device_id", alias = "deviceId")]
     pub hardware_id: Option<String>,
+    #[serde(alias = "boot_id", alias = "bootId")]
+    pub boot_id: Option<String>,
     #[serde(alias = "sht4x_temp_c", alias = "temperature", alias = "temperature_c")]
     pub temperature_c: Option<f64>,
     #[serde(alias = "sht4x_rh_pct", alias = "rh_pct", alias = "humidity_pct")]
@@ -274,6 +296,18 @@ pub struct SensorTelemetry {
     pub calibration_id: Option<String>,
     #[serde(alias = "timestamp_epoch", alias = "timestamp_ms")]
     pub timestamp_epoch: Option<i64>,
+    #[serde(alias = "captured_at_epoch_ms", alias = "capturedAtEpochMs")]
+    pub captured_at_epoch_ms: Option<i64>,
+    #[serde(alias = "timestamp_quality", alias = "timestampQuality")]
+    pub timestamp_quality: Option<String>,
+    #[serde(alias = "quality_flags", alias = "qualityFlags")]
+    pub quality_flags: Option<Vec<String>>,
+    #[serde(alias = "water_activity", alias = "waterActivity")]
+    pub water_activity: Option<f64>,
+    #[serde(alias = "calculation_version", alias = "calculationVersion")]
+    pub calculation_version: Option<String>,
+    #[serde(alias = "risk_level", alias = "riskLevel")]
+    pub risk_level: Option<RiskLevel>,
     #[serde(alias = "risk_index")]
     pub edge_risk_index: Option<f64>,
     #[serde(alias = "clock_hours_remaining")]
@@ -291,6 +325,7 @@ pub struct SensorTelemetry {
 impl SensorTelemetry {
     fn has_packet_data(&self) -> bool {
         self.hardware_id.is_some()
+            || self.boot_id.is_some()
             || self.temperature_c.is_some()
             || self.humidity_pct.is_some()
             || self.moisture_wet_basis_pct.is_some()
@@ -303,6 +338,12 @@ impl SensorTelemetry {
             || self.firmware_version.is_some()
             || self.calibration_id.is_some()
             || self.timestamp_epoch.is_some()
+            || self.captured_at_epoch_ms.is_some()
+            || self.timestamp_quality.is_some()
+            || self.quality_flags.is_some()
+            || self.water_activity.is_some()
+            || self.calculation_version.is_some()
+            || self.risk_level.is_some()
             || self.edge_risk_index.is_some()
             || self.status_color.is_some()
             || self.find_me_active.is_some()
@@ -318,7 +359,25 @@ pub struct LastReading {
     pub temperature: Option<f64>,
     pub seq: u64,
     pub at_ms: i64,
+    pub captured_at_ms: Option<i64>,
+    pub device_id: Option<String>,
+    pub boot_id: Option<String>,
+    pub risk_level: Option<RiskLevel>,
     pub telemetry: SensorTelemetry,
+}
+
+/// Latest hub upload metadata. Stored with the heap so the website can show
+/// receipt time and queue health without inventing a freshness threshold.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewayState {
+    pub hub_id: Option<String>,
+    pub hub_boot_id: Option<String>,
+    pub received_at_ms: Option<i64>,
+    pub firmware_version: Option<String>,
+    pub wifi_online: Option<bool>,
+    pub storage_healthy: Option<bool>,
+    pub queue_depth: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -348,6 +407,7 @@ pub struct HeapRuntime {
     pub readings: HashMap<String, LastReading>,
     /// Recovery events. Deliberately separate from `raked`.
     pub collected: HashMap<String, CollectionEvent>,
+    pub gateway: GatewayState,
     pub auto_realert_demo: bool,
     pub last_mode: Mode,
     pub last_wet: bool,
@@ -396,18 +456,35 @@ pub fn build_nodes(mode: Mode, _wet: bool, runtime: &HeapRuntime) -> Vec<SphereN
                 .copied()
                 .or_else(|| reading.and_then(|reading| reading.moisture));
             let temperature = reading.and_then(|reading| reading.temperature);
-            let risk_level = moisture.map_or(RiskLevel::Normal, |value| mode.risk_level(value));
+            let simulated = runtime.moisture.contains_key(&spec.id);
+            let risk_level = if simulated {
+                moisture.map_or(RiskLevel::Unknown, |value| mode.risk_level(value))
+            } else if let Some(hub_risk) = reading.and_then(|item| item.risk_level) {
+                hub_risk
+            } else if let Some(value) = moisture {
+                mode.risk_level(value)
+            } else {
+                RiskLevel::Unknown
+            };
+            let risk_source = if simulated {
+                RiskSource::Legacy
+            } else if reading.is_some_and(|item| item.risk_level.is_some()) {
+                RiskSource::Hub
+            } else if moisture.is_some() {
+                RiskSource::Legacy
+            } else {
+                RiskSource::Unknown
+            };
             let rake = runtime
                 .raked
                 .get(&spec.id)
                 .copied()
-                .filter(|_| risk_level != RiskLevel::Normal);
+                .filter(|_| matches!(risk_level, RiskLevel::Risk | RiskLevel::Critical));
             let collected = runtime.collected.get(&spec.id).copied();
             let detected =
                 reading.is_some_and(|item| item.seq > 0 || item.telemetry.has_packet_data());
             let last_seen_ms = detected.then(|| reading.map(|item| item.at_ms)).flatten();
             let offset = offset_m(spec.grid);
-            let simulated = runtime.moisture.contains_key(&spec.id);
             SphereNode {
                 id: spec.id,
                 zone: spec.zone,
@@ -421,6 +498,19 @@ pub fn build_nodes(mode: Mode, _wet: bool, runtime: &HeapRuntime) -> Vec<SphereN
                 temperature,
                 telemetry: reading.map(|item| item.telemetry.clone()),
                 risk_level,
+                risk_source,
+                device_id: reading.and_then(|item| item.device_id.clone()),
+                boot_id: reading.and_then(|item| item.boot_id.clone()),
+                seq: reading.map(|item| item.seq),
+                captured_at_ms: reading.and_then(|item| item.captured_at_ms),
+                received_at_ms: last_seen_ms,
+                timestamp_quality: reading
+                    .and_then(|item| item.telemetry.timestamp_quality.clone()),
+                quality_flags: reading
+                    .and_then(|item| item.telemetry.quality_flags.clone())
+                    .unwrap_or_default(),
+                calculation_version: reading
+                    .and_then(|item| item.telemetry.calculation_version.clone()),
                 simulated,
                 raked: rake.is_some(),
                 raked_at_ms: rake.map(|info| info.at_ms),
@@ -569,12 +659,26 @@ pub fn step_dry(runtime: &mut HeapRuntime, mode: Mode) -> usize {
     stepped
 }
 
-/// Store the latest gateway reading. Out-of-order and unknown spheres are rejected.
+/// Store the latest gateway reading using server receipt time. Kept for the
+/// existing callers and tests; v2 uploads pass the gateway receipt time instead.
+#[allow(dead_code)]
 pub fn record_reading(
     runtime: &mut HeapRuntime,
     id: &str,
     seq: u64,
     telemetry: SensorTelemetry,
+) -> bool {
+    record_reading_with(runtime, id, seq, telemetry, now_ms())
+}
+
+/// Store the latest gateway reading. Out-of-order and unknown spheres are
+/// rejected. `received_at_ms` is gateway receipt time, never sensor capture time.
+pub fn record_reading_with(
+    runtime: &mut HeapRuntime,
+    id: &str,
+    seq: u64,
+    telemetry: SensorTelemetry,
+    received_at_ms: i64,
 ) -> bool {
     if !node_exists(id) {
         return false;
@@ -588,13 +692,21 @@ pub fn record_reading(
     }
     let moisture = telemetry.moisture_wet_basis_pct;
     let temperature = telemetry.temperature_c;
+    let captured_at_ms = telemetry.captured_at_epoch_ms;
+    let device_id = telemetry.hardware_id.clone();
+    let boot_id = telemetry.boot_id.clone();
+    let risk_level = telemetry.risk_level;
     runtime.readings.insert(
         id.to_string(),
         LastReading {
             moisture,
             temperature,
             seq,
-            at_ms: now_ms(),
+            at_ms: received_at_ms,
+            captured_at_ms,
+            device_id,
+            boot_id,
+            risk_level,
             telemetry,
         },
     );
@@ -807,7 +919,8 @@ mod tests {
         );
         let nodes = build_nodes(Mode::Copra, false, &rt);
         let node = nodes.iter().find(|node| node.id == "C2-1").unwrap();
-        assert_eq!(node.risk_level, RiskLevel::Normal);
+        assert_eq!(node.risk_level, RiskLevel::Unknown);
+        assert_eq!(node.risk_source, RiskSource::Unknown);
         assert!(!node.raked);
     }
 
@@ -885,7 +998,8 @@ mod tests {
             .into_iter()
             .find(|n| n.id == "C2-1")
             .unwrap();
-        assert_eq!(node.risk_level, RiskLevel::Normal);
+        assert_eq!(node.risk_level, RiskLevel::Unknown);
+        assert_eq!(node.risk_source, RiskSource::Unknown);
         assert!(!node.raked);
     }
 

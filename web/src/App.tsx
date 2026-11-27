@@ -264,6 +264,9 @@ export default function App() {
           </nav>
 
           <div className="top-actions">
+            <a className="btn btn-ghost" href="/customer-setup.html">
+              Customer setup
+            </a>
             <span className={`demo-pill ${loadState}`} title="API and database health">
               <span
                 className={`status-dot ${statusTone}`}
@@ -356,6 +359,8 @@ export default function App() {
                 nodes={data.nodes}
                 totem={data.totem}
                 collection={data.collection}
+                counts={data.counts}
+                gateway={data.gateway}
                 mesh={data.mesh}
                 updatedAt={updatedAt}
                 mode={mode}

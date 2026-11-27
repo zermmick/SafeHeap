@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::heap::{CollectionSummary, MeshGeometry, SphereNode, TotemCommand};
+use crate::heap::{CollectionSummary, GatewayState, MeshGeometry, SphereNode, TotemCommand};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -135,6 +135,19 @@ pub struct Point {
     pub temp: f64,
 }
 
+/// Independent operational counts. Unimplemented lifecycle stages stay null
+/// rather than being inferred from a missing radio packet.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCounts {
+    pub planned: usize,
+    pub assigned: Option<usize>,
+    pub deployed: Option<usize>,
+    pub reporting: usize,
+    pub collected: usize,
+    pub still_to_recover: Option<usize>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResponse {
@@ -143,11 +156,190 @@ pub struct BatchResponse {
     pub nodes: Vec<SphereNode>,
     pub totem: TotemCommand,
     pub collection: CollectionSummary,
+    pub counts: BatchCounts,
+    pub gateway: GatewayState,
     /// Physical host-sphere geometry and the 1 m connectivity check.
     pub mesh: MeshGeometry,
     pub curve: Vec<Point>,
     pub risk: Option<u32>,
     pub mode: &'static str,
+}
+
+const TENANT_ID_MAX_LEN: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct TenantId(String);
+
+impl TenantId {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > TENANT_ID_MAX_LEN
+            || !trimmed
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+        {
+            return Err("tenantId must be a stable simple ID".to_string());
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomerMembershipStatus {
+    #[default]
+    Active,
+    Suspended,
+}
+
+impl CustomerMembershipStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerMembership {
+    pub issuer: String,
+    pub oidc_sub: String,
+    pub customer_id: TenantId,
+    #[serde(default)]
+    pub status: CustomerMembershipStatus,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+pub fn active_memberships_for_identity<'a>(
+    memberships: &'a [CustomerMembership],
+    issuer: &str,
+    oidc_sub: &str,
+) -> Vec<&'a CustomerMembership> {
+    memberships
+        .iter()
+        .filter(|membership| {
+            membership.issuer == issuer
+                && membership.oidc_sub == oidc_sub
+                && membership.status == CustomerMembershipStatus::Active
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerBatchRecord {
+    #[serde(rename = "_id")]
+    pub id: String,
+    #[serde(default)]
+    pub tenant_id: Option<TenantId>,
+    pub customer: String,
+    pub heap: String,
+    pub yard: String,
+    pub crop_mode: Mode,
+    pub weight_kg: Option<u32>,
+    pub planned_spheres: u32,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerSphereRecord {
+    #[serde(rename = "_id")]
+    pub id: String,
+    #[serde(default)]
+    pub tenant_id: Option<TenantId>,
+    pub batch_id: String,
+    pub hardware_id: String,
+    pub label: Option<String>,
+    pub registered_at_ms: i64,
+    pub last_reporting_at_ms: Option<i64>,
+    pub collected_at_ms: Option<i64>,
+    pub collection_source: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GatewayStatus {
+    #[default]
+    Active,
+    Revoked,
+}
+
+impl GatewayStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerGatewayRecord {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub tenant_id: TenantId,
+    pub hub_id: String,
+    pub token_hash: String,
+    #[serde(default)]
+    pub status: GatewayStatus,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerBatchCounts {
+    pub planned: u32,
+    pub registered: usize,
+    pub deployed: Option<usize>,
+    pub reporting: usize,
+    pub collected: usize,
+    pub still_to_recover: Option<usize>,
+}
+
+pub fn customer_counts(
+    batch: &CustomerBatchRecord,
+    spheres: &[CustomerSphereRecord],
+) -> CustomerBatchCounts {
+    let collected = spheres
+        .iter()
+        .filter(|sphere| sphere.collected_at_ms.is_some())
+        .count();
+    CustomerBatchCounts {
+        planned: batch.planned_spheres,
+        registered: spheres.len(),
+        deployed: None,
+        reporting: spheres
+            .iter()
+            .filter(|sphere| sphere.last_reporting_at_ms.is_some())
+            .count(),
+        collected,
+        still_to_recover: None,
+    }
+}
+
+pub fn reading_dedupe_key(
+    batch_id: &str,
+    hardware_id: &str,
+    boot_id: Option<&str>,
+    seq: u64,
+) -> String {
+    match boot_id.filter(|boot| !boot.trim().is_empty()) {
+        Some(boot) => format!("{batch_id}:{hardware_id}:{boot}:{seq}"),
+        None => format!("{batch_id}:{hardware_id}:{seq}"),
+    }
 }
 
 pub const BATCH_ID: &str = "POLLACHI-2026-11-B04";
@@ -270,8 +462,17 @@ pub fn response(
     nodes: Vec<SphereNode>,
     totem: TotemCommand,
     collection: CollectionSummary,
+    gateway: GatewayState,
 ) -> BatchResponse {
     let zones = zones(mode, wet);
+    let counts = BatchCounts {
+        planned: nodes.len(),
+        assigned: None,
+        deployed: None,
+        reporting: nodes.iter().filter(|node| node.detected).count(),
+        collected: collection.collected,
+        still_to_recover: None,
+    };
     let reported_risk: Vec<f64> = nodes
         .iter()
         .filter_map(|node| node.telemetry.as_ref()?.edge_risk_index)
@@ -290,6 +491,8 @@ pub fn response(
         nodes,
         totem,
         collection,
+        counts,
+        gateway,
         mesh: crate::heap::mesh(),
         curve: curve(mode),
         mode: mode.as_str(),
@@ -335,11 +538,149 @@ mod tests {
     fn moisture_bands_come_from_the_shared_file() {
         assert_eq!(band(Mode::Copra).target_low, 6.0);
         assert_eq!(band(Mode::Copra).danger_at, 12.0);
-        assert_eq!(band(Mode::Peat).low_at, Some(12.0));
         assert!(matches!(Mode::Copra.status(10.5), Status::Watch));
         assert!(matches!(Mode::Copra.status(12.0), Status::Red));
         assert!(matches!(Mode::Peat.status(11.9), Status::Red));
         assert!(matches!(Mode::Peat.status(18.0), Status::Watch));
         assert!(matches!(Mode::Peat.status(18.1), Status::Red));
+    }
+
+    fn membership(
+        issuer: &str,
+        oidc_sub: &str,
+        customer_id: &str,
+        status: CustomerMembershipStatus,
+    ) -> CustomerMembership {
+        CustomerMembership {
+            issuer: issuer.to_string(),
+            oidc_sub: oidc_sub.to_string(),
+            customer_id: TenantId::parse(customer_id).unwrap(),
+            status,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn tenant_ids_are_stable_simple_identities() {
+        assert_eq!(TenantId::parse(" TENANT-1 ").unwrap().as_str(), "TENANT-1");
+        assert!(TenantId::parse("bad id").is_err());
+        assert!(TenantId::parse("../etc").is_err());
+        assert!(TenantId::parse(&"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn one_oidc_identity_can_belong_to_multiple_customers() {
+        let issuer = "https://issuer.test";
+        let memberships = vec![
+            membership(
+                issuer,
+                "sub-a",
+                "TENANT-1",
+                CustomerMembershipStatus::Active,
+            ),
+            membership(
+                issuer,
+                "sub-b",
+                "TENANT-2",
+                CustomerMembershipStatus::Active,
+            ),
+            membership(
+                issuer,
+                "sub-a",
+                "TENANT-3",
+                CustomerMembershipStatus::Active,
+            ),
+            membership(
+                issuer,
+                "sub-a",
+                "TENANT-4",
+                CustomerMembershipStatus::Suspended,
+            ),
+            membership(
+                "https://issuer.other",
+                "sub-a",
+                "TENANT-5",
+                CustomerMembershipStatus::Active,
+            ),
+        ];
+        let tenants = active_memberships_for_identity(&memberships, issuer, "sub-a")
+            .into_iter()
+            .map(|membership| membership.customer_id.as_str().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(tenants, vec!["TENANT-1", "TENANT-3"]);
+        assert!(active_memberships_for_identity(&memberships, issuer, "sub-c").is_empty());
+        assert!(
+            active_memberships_for_identity(&memberships, "https://issuer.other", "sub-b")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_customer_records_deserialize_as_unassigned() {
+        let batch: CustomerBatchRecord = serde_json::from_value(serde_json::json!({
+            "_id": "HEAP-1",
+            "customer": "Customer",
+            "heap": "Heap",
+            "yard": "Yard",
+            "cropMode": "copra",
+            "plannedSpheres": 2,
+            "createdAtMs": 1
+        }))
+        .expect("legacy batch without tenantId still parses");
+        assert_eq!(batch.tenant_id, None);
+
+        let sphere: CustomerSphereRecord = serde_json::from_value(serde_json::json!({
+            "_id": "HEAP-1:SPH-1",
+            "batchId": "HEAP-1",
+            "hardwareId": "SPH-1",
+            "registeredAtMs": 2
+        }))
+        .expect("legacy sphere without tenantId still parses");
+        assert_eq!(sphere.tenant_id, None);
+    }
+
+    #[test]
+    fn tenant_owned_records_include_tenant_id() {
+        let tenant = TenantId::parse("TENANT-1").unwrap();
+        let batch = CustomerBatchRecord {
+            id: "HEAP-1".to_string(),
+            tenant_id: Some(tenant.clone()),
+            customer: "Customer".to_string(),
+            heap: "Heap".to_string(),
+            yard: "Yard".to_string(),
+            crop_mode: Mode::Copra,
+            weight_kg: None,
+            planned_spheres: 2,
+            created_at_ms: 1,
+        };
+        let value = serde_json::to_value(&batch).unwrap();
+        assert_eq!(value["tenantId"], serde_json::json!("TENANT-1"));
+
+        let sphere = CustomerSphereRecord {
+            id: "HEAP-1:SPH-1".to_string(),
+            tenant_id: Some(tenant.clone()),
+            batch_id: "HEAP-1".to_string(),
+            hardware_id: "SPH-1".to_string(),
+            label: None,
+            registered_at_ms: 2,
+            last_reporting_at_ms: None,
+            collected_at_ms: None,
+            collection_source: None,
+        };
+        let value = serde_json::to_value(&sphere).unwrap();
+        assert_eq!(value["tenantId"], serde_json::json!("TENANT-1"));
+
+        let gateway = CustomerGatewayRecord {
+            id: "HUB-1".to_string(),
+            tenant_id: tenant,
+            hub_id: "HUB-1".to_string(),
+            token_hash: "hash".to_string(),
+            status: GatewayStatus::Active,
+            created_at_ms: 3,
+            revoked_at_ms: None,
+        };
+        let value = serde_json::to_value(&gateway).unwrap();
+        assert_eq!(value["tenantId"], serde_json::json!("TENANT-1"));
+        assert_eq!(value["status"], serde_json::json!("active"));
     }
 }

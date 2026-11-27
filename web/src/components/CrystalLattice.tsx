@@ -55,10 +55,11 @@ function brickCourses(nodes: SphereNode[]): SphereNode[] {
 }
 
 export function nodeState(node: SphereNode): NodeState {
-  if (!node.simulated && (!node.detected || node.telemetry?.moistureWetBasisPct == null)) return "unknown";
+  if (node.riskLevel === "UNKNOWN") return "unknown";
+  if (node.riskLevel === "CRITICAL") return node.raked ? "drying" : "critical";
+  if (node.riskLevel === "RISK") return node.raked ? "drying" : "risk";
   if (node.riskLevel === "NORMAL") return "stable";
-  if (node.raked) return "drying";
-  return node.riskLevel === "CRITICAL" ? "critical" : "risk";
+  return "unknown";
 }
 
 export function nodeColor(node: SphereNode): string {

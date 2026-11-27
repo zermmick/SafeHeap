@@ -1,10 +1,16 @@
 import type {
+  BatchCounts,
   BatchMeta,
   CollectionSource,
   CollectionSummary,
+  CustomerBatchCounts,
+  CustomerBatchRecord,
+  CustomerSphereRecord,
+  GatewayState,
   MeshGeometry,
   Mode,
   Point,
+  RiskLevel,
   SphereNode,
   TotemCommand,
   Zone,
@@ -18,6 +24,8 @@ export interface BatchResponse {
   nodes: SphereNode[];
   totem: TotemCommand;
   collection: CollectionSummary;
+  counts: BatchCounts;
+  gateway: GatewayState;
   mesh: MeshGeometry;
   curve: Point[];
   risk: number | null;
@@ -28,7 +36,83 @@ export interface IngestResult {
   batchId: string;
   accepted: number;
   duplicates: number;
+  stored: number;
+  unmapped: number;
+  rejected: number;
   schemaVersion: number;
+  gateway?: { lastReceiptMs: number };
+}
+
+export interface IngestSnapshot {
+  nodeId: string;
+  slotId?: string | null;
+  seq: number;
+  bootId?: string | null;
+  capturedAtEpochMs?: number | null;
+  timestampQuality?: string | null;
+  qualityFlags?: string[] | null;
+  riskLevel?: RiskLevel | null;
+  [key: string]: unknown;
+}
+
+export interface IngestGateway {
+  receivedAtEpochMs: number;
+  firmwareVersion?: string | null;
+  wifiOnline?: boolean | null;
+  storageHealthy?: boolean | null;
+  queueDepth?: number | null;
+}
+
+export interface IngestRequest {
+  schemaVersion: number;
+  batchId: string;
+  yardId?: string | null;
+  hubId?: string | null;
+  hubBootId?: string | null;
+  cropMode?: string | null;
+  gateway?: IngestGateway | null;
+  snapshots: IngestSnapshot[];
+}
+
+export interface CreateCustomerBatchRequest {
+  batchId: string;
+  customer: string;
+  heap: string;
+  yard: string;
+  cropMode: Mode;
+  weightKg?: number | null;
+  plannedSpheres: number;
+}
+
+export interface RegisterCustomerSphereRequest {
+  hardwareId: string;
+  label?: string | null;
+}
+
+export type CustomerCollectionSource = "QR" | "NFC" | "GATEWAY" | "MANUAL";
+
+export interface CustomerBatchDetail {
+  batch: CustomerBatchRecord;
+  spheres: CustomerSphereRecord[];
+  counts: CustomerBatchCounts;
+}
+
+export interface CustomerSphereMutation {
+  sphere: CustomerSphereRecord;
+  counts: CustomerBatchCounts;
+}
+
+export interface CustomerMembership {
+  customerId: string;
+  status: "active" | "suspended";
+}
+
+export interface AuthenticatedUser {
+  authenticated: true;
+  sub: string;
+  issuer: string;
+  tenantIds: string[];
+  memberships: CustomerMembership[];
 }
 
 export interface RakeResult {
@@ -51,6 +135,7 @@ export interface CollectResult {
 export type DemoAction = "risk" | "critical" | "dry" | "auto" | "collect" | "reset-collection";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+const CSRF_COOKIE = "safeheap_csrf";
 
 function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
@@ -68,6 +153,51 @@ async function parse<T>(response: Response): Promise<T> {
     throw new Error(message);
   }
   return (await response.json()) as T;
+}
+
+function csrfCookie(): string {
+  if (typeof document === "undefined") return "";
+  const prefix = `${CSRF_COOKIE}=`;
+  const item = document.cookie.split(";").map((part) => part.trim()).find((part) => part.startsWith(prefix));
+  if (!item) return "";
+  try {
+    return decodeURIComponent(item.slice(prefix.length));
+  } catch {
+    return item.slice(prefix.length);
+  }
+}
+
+export async function fetchCurrentUser(signal?: AbortSignal): Promise<AuthenticatedUser | null> {
+  const response = await fetch(apiUrl("/api/auth/me"), {
+    credentials: "include",
+    signal,
+  });
+  if (response.status === 401) return null;
+  return parse<AuthenticatedUser>(response);
+}
+
+export function beginLogin(returnTo = "/customer-setup.html"): void {
+  const query = new URLSearchParams({ returnTo });
+  window.location.assign(apiUrl(`/api/auth/login?${query.toString()}`));
+}
+
+export async function logoutCurrentUser(): Promise<void> {
+  const csrf = csrfCookie();
+  const response = await fetch(apiUrl("/api/auth/logout"), {
+    method: "POST",
+    credentials: "include",
+    headers: csrf ? { "x-csrf-token": csrf } : {},
+  });
+  if (!response.ok) {
+    let message = `API returned ${response.status}`;
+    try {
+      const body = (await response.json()) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      // keep the status message
+    }
+    throw new Error(message);
+  }
 }
 
 export async function fetchBatch(mode: Mode, signal?: AbortSignal): Promise<BatchResponse> {
@@ -106,16 +236,99 @@ export async function runDemo(action: DemoAction, mode: Mode): Promise<{ autoRea
   return parse<{ autoRealert: boolean }>(response);
 }
 
-export async function ingest(
-  batchId: string,
-  snapshots: Array<{ nodeId: string; seq: number }>,
-): Promise<IngestResult> {
+export async function ingest(body: IngestRequest, token?: string): Promise<IngestResult> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (token?.trim()) headers["x-safeheap-token"] = token.trim();
   const response = await fetch(apiUrl("/api/ingest"), {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ schemaVersion: 1, batchId, snapshots }),
+    headers,
+    body: JSON.stringify(body),
   });
   return parse<IngestResult>(response);
+}
+
+function customerHeaders(customerId: string, mutating = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-safeheap-customer-id": customerId,
+  };
+  if (mutating) {
+    const csrf = csrfCookie();
+    if (!csrf) throw new Error("CSRF token is missing. Sign in again and retry.");
+    headers["x-csrf-token"] = csrf;
+  }
+  return headers;
+}
+
+export async function createCustomerBatch(
+  body: CreateCustomerBatchRequest,
+  customerId: string,
+): Promise<{ batch: CustomerBatchRecord }> {
+  const response = await fetch(apiUrl("/api/customer/batches"), {
+    method: "POST",
+    credentials: "include",
+    headers: customerHeaders(customerId, true),
+    body: JSON.stringify(body),
+  });
+  return parse(response);
+}
+
+export async function listCustomerBatches(
+  customerId: string,
+): Promise<{ batches: CustomerBatchRecord[] }> {
+  const response = await fetch(apiUrl("/api/customer/batches"), {
+    credentials: "include",
+    headers: customerHeaders(customerId),
+  });
+  return parse(response);
+}
+
+export async function fetchCustomerBatch(
+  id: string,
+  customerId: string,
+): Promise<CustomerBatchDetail> {
+  const response = await fetch(apiUrl(`/api/customer/batches/${encodeURIComponent(id)}`), {
+    credentials: "include",
+    headers: customerHeaders(customerId),
+  });
+  return parse(response);
+}
+
+export async function registerCustomerSphere(
+  batchId: string,
+  body: RegisterCustomerSphereRequest,
+  customerId: string,
+): Promise<CustomerSphereMutation> {
+  const response = await fetch(
+    apiUrl(`/api/customer/batches/${encodeURIComponent(batchId)}/spheres`),
+    {
+      method: "POST",
+      credentials: "include",
+      headers: customerHeaders(customerId, true),
+      body: JSON.stringify(body),
+    },
+  );
+  return parse(response);
+}
+
+export async function collectCustomerSphere(
+  batchId: string,
+  hardwareId: string,
+  source: CustomerCollectionSource,
+  customerId: string,
+): Promise<CustomerSphereMutation> {
+  const response = await fetch(
+    apiUrl(
+      `/api/customer/batches/${encodeURIComponent(batchId)}/spheres/${encodeURIComponent(hardwareId)}/collect`,
+    ),
+    {
+      method: "POST",
+      credentials: "include",
+      headers: customerHeaders(customerId, true),
+      body: JSON.stringify({ source }),
+    },
+  );
+  return parse(response);
 }
 
 export async function health(
