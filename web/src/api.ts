@@ -102,6 +102,11 @@ export interface CustomerSphereMutation {
   counts: CustomerBatchCounts;
 }
 
+export interface CustomerSphereRemoval {
+  removed: string;
+  counts: CustomerBatchCounts;
+}
+
 export interface CustomerGateway {
   hubId: string;
   status: "active" | "revoked";
@@ -355,6 +360,20 @@ export async function deployCustomerSphere(
       `/api/customer/batches/${encodeURIComponent(batchId)}/spheres/${encodeURIComponent(hardwareId)}/deploy`,
     ),
     { method: "POST", credentials: "include", headers: customerHeaders(customerId, true) },
+  );
+  return parse(response);
+}
+
+export async function removeCustomerSphere(
+  batchId: string,
+  hardwareId: string,
+  customerId: string,
+): Promise<CustomerSphereRemoval> {
+  const response = await fetch(
+    apiUrl(
+      `/api/customer/batches/${encodeURIComponent(batchId)}/spheres/${encodeURIComponent(hardwareId)}`,
+    ),
+    { method: "DELETE", credentials: "include", headers: customerHeaders(customerId, true) },
   );
   return parse(response);
 }

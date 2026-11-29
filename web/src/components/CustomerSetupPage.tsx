@@ -10,6 +10,7 @@ import {
   listCustomerGateways,
   logoutCurrentUser,
   registerCustomerSphere,
+  removeCustomerSphere,
   type AuthenticatedUser,
   type CreateCustomerBatchRequest,
   type CustomerBatchDetail,
@@ -272,6 +273,32 @@ export default function CustomerSetupPage() {
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not record deployment");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemove(sphereHardwareId: string) {
+    if (!tenantId || !selectedId) return;
+    const confirmed = globalThis.confirm?.(
+      `Remove ${sphereHardwareId} from this batch? The registration cannot be restored.`,
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await removeCustomerSphere(selectedId, sphereHardwareId, tenantId);
+      setDetail((current) =>
+        current
+          ? {
+              ...current,
+              spheres: current.spheres.filter((sphere) => sphere.hardwareId !== sphereHardwareId),
+              counts: result.counts,
+            }
+          : current,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove the sphere");
     } finally {
       setBusy(false);
     }
@@ -573,6 +600,18 @@ export default function CustomerSetupPage() {
                               disabled={busy || !canManage || sphere.collectedAtMs != null}
                             >
                               Record recovery
+                            </button>
+                            <button
+                              className="btn btn-ghost"
+                              onClick={() => handleRemove(sphere.hardwareId)}
+                              disabled={busy || !canManage || sphere.lastReportingAtMs != null}
+                              title={
+                                sphere.lastReportingAtMs != null
+                                  ? "A sphere that has reported readings keeps its record"
+                                  : "Remove this registration"
+                              }
+                            >
+                              Remove
                             </button>
                           </div>
                         </td>
