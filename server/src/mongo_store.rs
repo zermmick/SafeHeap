@@ -514,6 +514,24 @@ impl MongoStore {
         self.register_customer_sphere(sphere).await
     }
 
+    pub async fn delete_customer_sphere_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        hardware_id: &str,
+    ) -> Result<bool, String> {
+        let result = self
+            .customer_spheres
+            .delete_one(doc! {
+                "_id": format!("{batch_id}:{hardware_id}"),
+                "batchId": batch_id,
+                "tenantId": tenant_id.as_str(),
+            })
+            .await
+            .map_err(|_| "MongoDB sphere delete failed".to_string())?;
+        Ok(result.deleted_count > 0)
+    }
+
     pub async fn customer_spheres_for_tenant(
         &self,
         tenant_id: &TenantId,

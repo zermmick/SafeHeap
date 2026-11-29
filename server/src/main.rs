@@ -18,7 +18,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
@@ -611,6 +611,32 @@ impl CustomerStore {
                 }
                 data.spheres.insert(sphere.id.clone(), sphere.clone());
                 Ok(true)
+            }
+        }
+    }
+
+    async fn delete_customer_sphere(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        hardware_id: &str,
+    ) -> Result<bool, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .delete_customer_sphere_for_tenant(tenant_id, batch_id, hardware_id)
+                .await
+                .map_err(|_| Self::mongo_error("sphere delete")),
+            Self::Memory(store) => {
+                let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let id = format!("{batch_id}:{hardware_id}");
+                let owned = data
+                    .spheres
+                    .get(&id)
+                    .is_some_and(|sphere| sphere.tenant_id.as_ref() == Some(tenant_id));
+                if owned {
+                    data.spheres.remove(&id);
+                }
+                Ok(owned)
             }
         }
     }
@@ -3223,6 +3249,50 @@ async fn register_customer_sphere(
     ))
 }
 
+async fn remove_customer_sphere(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((id, hardware_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_context(&headers).await?;
+    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
+        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+    }
+    let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "hardwareId must be a stable simple ID",
+        )
+    })?;
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch(context.tenant_id(), &id)
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
+    let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
+    let registered = spheres
+        .iter()
+        .find(|sphere| sphere.hardware_id == hardware_id)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "sphere not registered"))?;
+    if registered.last_reporting_at_ms.is_some() {
+        // The stored readings belong to this sphere, so a registration that has
+        // already reported keeps its record instead of orphaning those packets.
+        return Err(error(
+            StatusCode::CONFLICT,
+            "sphere has reported readings and cannot be removed",
+        ));
+    }
+    let removed = store
+        .delete_customer_sphere(context.tenant_id(), &id, &hardware_id)
+        .await?;
+    if !removed {
+        return Err(error(StatusCode::NOT_FOUND, "sphere not registered"));
+    }
+    let remaining = store.customer_spheres(context.tenant_id(), &id).await?;
+    let counts = customer_counts(&batch, &remaining);
+    Ok(Json(json!({ "removed": hardware_id, "counts": counts })))
+}
+
 async fn collect_customer_sphere(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4330,6 +4400,92 @@ mod tests {
             .status(),
             StatusCode::FORBIDDEN,
             "the hub list must require an active membership too"
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_sphere_registration_can_be_removed_until_it_reports() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let headers = selected_tenant_headers(&session, &csrf, "customer-a");
+
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                headers.clone(),
+                json!({
+                    "batchId": "NEW-BATCH-REMOVE",
+                    "customer": "Customer A",
+                    "heap": "Heap A",
+                    "yard": "Yard A",
+                    "cropMode": "copra",
+                    "plannedSpheres": 2
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for hardware_id in ["SPHERE-A-0001", "SPHERE-A-0002"] {
+            assert_eq!(
+                customer_json_request(
+                    &app,
+                    Method::POST,
+                    "/api/customer/batches/NEW-BATCH-REMOVE/spheres",
+                    headers.clone(),
+                    json!({ "hardwareId": hardware_id, "label": null }),
+                )
+                .await
+                .status(),
+                StatusCode::CREATED
+            );
+        }
+
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::DELETE,
+                "/api/customer/batches/NEW-BATCH-REMOVE/spheres/SPHERE-A-0001",
+                headers.clone(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::DELETE,
+                "/api/customer/batches/NEW-BATCH-REMOVE/spheres/SPHERE-A-0001",
+                headers.clone(),
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND,
+            "removing an unknown registration must not look like success"
+        );
+
+        // A sphere that has already reported keeps its record: the stored
+        // readings belong to it.
+        if let CustomerStore::Memory(store) = state.customer_store() {
+            let mut data = store.data.lock().unwrap();
+            data.spheres
+                .get_mut("NEW-BATCH-REMOVE:SPHERE-A-0002")
+                .expect("the second sphere is registered")
+                .last_reporting_at_ms = Some(heap::now_ms());
+        }
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::DELETE,
+                "/api/customer/batches/NEW-BATCH-REMOVE/spheres/SPHERE-A-0002",
+                headers,
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
         );
     }
 
@@ -6175,6 +6331,10 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/customer/batches/{id}/spheres",
             post(register_customer_sphere),
+        )
+        .route(
+            "/customer/batches/{id}/spheres/{hardwareId}",
+            delete(remove_customer_sphere),
         )
         .route(
             "/customer/batches/{id}/spheres/{hardwareId}/collect",
