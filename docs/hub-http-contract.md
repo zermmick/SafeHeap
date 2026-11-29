@@ -47,6 +47,10 @@ x-safeheap-gateway-token: <credential>
 
 Send this on boot, then on a fixed interval (60 s is a reasonable default).
 
+For a demo without hardware, `tools/hub-simulator.mjs` sends exactly this
+heartbeat on an interval and reports the firmware string `hub-simulator`, so the
+Hubs card never looks like a real device is talking. It does not upload readings.
+
 ```http
 POST /api/gateway/heartbeat
 x-safeheap-gateway-token: <credential>
