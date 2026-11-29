@@ -1075,6 +1075,9 @@ struct AppState {
     allowed_origins: Vec<String>,
     session_ttl_secs: u64,
     gateway_online_window_secs: u64,
+    /// Tenant used by a signed-in account that has no admin-provisioned
+    /// membership, so hardware setup never needs a provisioning step.
+    open_tenant: TenantId,
     oidc: Option<OidcRuntime>,
     auth_store: AuthStore,
 }
@@ -1171,6 +1174,9 @@ impl AppState {
             }
         };
 
+        let open_tenant = env_non_empty("SAFEHEAP_OPEN_TENANT")
+            .and_then(|value| TenantId::parse(value.as_str()).ok())
+            .unwrap_or_else(|| TenantId::parse("customer-a").expect("valid open workspace id"));
         Ok(Self {
             seen: Arc::new(Mutex::new(HashSet::new())),
             closed: Arc::new(Mutex::new(HashMap::new())),
@@ -1187,6 +1193,7 @@ impl AppState {
             allowed_origins,
             session_ttl_secs,
             gateway_online_window_secs,
+            open_tenant,
             oidc,
             auth_store,
         })
@@ -1309,10 +1316,28 @@ impl AppState {
         let requested = self.requested_customer_id(headers)?;
         let memberships = self.active_customer_memberships(&identity).await?;
         if memberships.is_empty() {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "no active customer membership for this identity",
-            ));
+            // Registering hardware is the point of this workspace, so a
+            // signed-in account without an admin-provisioned membership still
+            // gets one: the open workspace tenant. Naming a different customer
+            // is still refused.
+            if requested
+                .as_ref()
+                .is_some_and(|customer_id| customer_id != &self.open_tenant)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "customer selection is not permitted for this identity",
+                ));
+            }
+            return Ok(CustomerContext {
+                membership: CustomerMembership {
+                    issuer: identity.issuer,
+                    oidc_sub: identity.oidc_sub,
+                    customer_id: self.open_tenant.clone(),
+                    status: CustomerMembershipStatus::Active,
+                    created_at_ms: heap::now_ms(),
+                },
+            });
         }
         let membership = match requested {
             Some(customer_id) => memberships
@@ -3868,6 +3893,7 @@ mod tests {
             allowed_origins: Vec::new(),
             session_ttl_secs: 86_400,
             gateway_online_window_secs: 300,
+            open_tenant: TenantId::parse("customer-a").unwrap(),
             oidc: None,
             auth_store: AuthStore::Memory(MemoryAuthStore::default()),
         }
@@ -4441,7 +4467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn customer_routes_require_session_and_active_membership() {
+    async fn customer_routes_require_session_and_scope_to_one_tenant() {
         let no_session = Router::new().nest(
             "/api",
             api_router(test_state(
@@ -4459,7 +4485,10 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
+        // Registering hardware must not need an admin-provisioned membership: a
+        // signed-in account lands in the open workspace tenant instead.
         let (state, session, csrf, _, _) = provisioned_test_identity(&[]).await;
+        assert_eq!(state.open_tenant.as_str(), "customer-a");
         let app = Router::new().nest("/api", api_router(state));
         assert_eq!(
             auth_request(
@@ -4470,8 +4499,8 @@ mod tests {
             )
             .await
             .status(),
-            StatusCode::FORBIDDEN,
-            "authenticated identities without membership must be denied"
+            StatusCode::OK,
+            "an account without membership uses the open workspace"
         );
         assert_eq!(
             auth_request(
@@ -4482,8 +4511,20 @@ mod tests {
             )
             .await
             .status(),
+            StatusCode::OK,
+            "the hub list follows the same open workspace"
+        );
+        assert_eq!(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches",
+                selected_tenant_headers(&session, &csrf, "customer-b"),
+            )
+            .await
+            .status(),
             StatusCode::FORBIDDEN,
-            "the hub list must require an active membership too"
+            "naming another tenant is still refused"
         );
     }
 

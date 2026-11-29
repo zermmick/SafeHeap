@@ -4,6 +4,11 @@
   padding: var(--s10) var(--s6) var(--s16);
 }
 
+/* The hardware workspace is also a tab of the main app, which already pads. */
+.sample-embedded {
+  padding: var(--s6) 0 var(--s12);
+}
+
 .sample-head {
   display: flex;
   align-items: flex-end;

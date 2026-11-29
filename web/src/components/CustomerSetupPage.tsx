@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import "../sample-ingest.css";
 import {
   beginLogin,
   collectCustomerSphere,
@@ -45,7 +46,7 @@ function latestReadingLabel(reading: CustomerReading | undefined): string {
   return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
-export default function CustomerSetupPage() {
+export default function CustomerSetupPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [user, setUser] = useState<AuthenticatedUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [tenantId, setTenantId] = useState("");
@@ -68,6 +69,13 @@ export default function CustomerSetupPage() {
   const [onlineWindowSeconds, setOnlineWindowSeconds] = useState(300);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const activeMemberships =
+    user?.memberships.filter((membership) => membership.status === "active") ?? [];
+  // Signing in is all the hardware workspace needs: when the account has no
+  // admin-provisioned membership the API resolves the open workspace tenant.
+  const workspaceReady = embedded ? Boolean(user) : Boolean(user && tenantId);
+  const canManage = !authLoading && workspaceReady;
 
   useEffect(() => {
     let active = true;
@@ -93,7 +101,7 @@ export default function CustomerSetupPage() {
     setBatches([]);
     setSelectedId("");
     setDetail(null);
-    if (!tenantId) return;
+    if (!workspaceReady) return;
 
     let active = true;
     listCustomerBatches(tenantId)
@@ -112,11 +120,11 @@ export default function CustomerSetupPage() {
     return () => {
       active = false;
     };
-  }, [tenantId]);
+  }, [workspaceReady, tenantId]);
 
   useEffect(() => {
     setGateways([]);
-    if (!tenantId) return;
+    if (!workspaceReady) return;
     let active = true;
     listCustomerGateways(tenantId)
       .then((list) => {
@@ -130,14 +138,14 @@ export default function CustomerSetupPage() {
     return () => {
       active = false;
     };
-  }, [tenantId]);
+  }, [workspaceReady, tenantId]);
 
   function patchForm(patch: Partial<typeof form>) {
     setForm((current) => ({ ...current, ...patch }));
   }
 
   useEffect(() => {
-    if (!tenantId || !selectedId) {
+    if (!workspaceReady || !selectedId) {
       setDetail(null);
       return;
     }
@@ -152,10 +160,25 @@ export default function CustomerSetupPage() {
     return () => {
       active = false;
     };
-  }, [selectedId, tenantId]);
+  }, [selectedId, workspaceReady, tenantId]);
+
+  // Keep the sphere table live while the workspace is open: registered hardware
+  // reports on its own schedule, so the counts and readings must move without a
+  // manual refresh.
+  useEffect(() => {
+    if (!embedded || !workspaceReady || !selectedId) return;
+    const timer = window.setInterval(() => {
+      fetchCustomerBatch(selectedId, tenantId)
+        .then((next) => setDetail(next))
+        .catch(() => {
+          // The next tick retries; manual refresh still reports the error.
+        });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [embedded, selectedId, workspaceReady, tenantId]);
 
   async function refreshBatches() {
-    if (!tenantId) return;
+    if (!workspaceReady) return;
     const list = await listCustomerBatches(tenantId);
     setBatches(list.batches);
     setSelectedId((current) =>
@@ -166,7 +189,7 @@ export default function CustomerSetupPage() {
   }
 
   async function handleRefresh() {
-    if (!tenantId) return;
+    if (!workspaceReady) return;
     setBusy(true);
     setError("");
     try {
@@ -182,8 +205,8 @@ export default function CustomerSetupPage() {
   }
 
   async function handleCreate() {
-    if (!tenantId) {
-      setError("Sign in and select an authorized customer first");
+    if (!workspaceReady) {
+      setError("Sign in to register hardware");
       return;
     }
     const plannedText = form.plannedSpheres.trim();
@@ -267,7 +290,7 @@ export default function CustomerSetupPage() {
   }
 
   async function handleDeploy(sphereHardwareId: string) {
-    if (!tenantId || !selectedId) return;
+    if (!workspaceReady || !selectedId) return;
     setBusy(true);
     setError("");
     try {
@@ -291,7 +314,7 @@ export default function CustomerSetupPage() {
   }
 
   async function handleRemove(sphereHardwareId: string) {
-    if (!tenantId || !selectedId) return;
+    if (!workspaceReady || !selectedId) return;
     const confirmed = globalThis.confirm?.(
       `Remove ${sphereHardwareId} from this batch? The registration cannot be restored.`,
     );
@@ -317,7 +340,7 @@ export default function CustomerSetupPage() {
   }
 
   async function handleCollect(sphereHardwareId: string) {
-    if (!tenantId || !selectedId) return;
+    if (!workspaceReady || !selectedId) return;
     setBusy(true);
     setError("");
     try {
@@ -358,15 +381,13 @@ export default function CustomerSetupPage() {
     }
   }
 
-  const activeMemberships = user?.memberships.filter((membership) => membership.status === "active") ?? [];
-  const canManage = !authLoading && Boolean(user && tenantId && activeMemberships.some((item) => item.customerId === tenantId));
-
   const atPlannedCount = detail
     ? detail.counts.registered >= detail.batch.plannedSpheres
     : false;
 
   return (
-    <main className="sample-page">
+    <main className={embedded ? "sample-page sample-embedded" : "sample-page"}>
+      {embedded ? null : (
       <header className="sample-head">
         <div>
           <p className="eyebrow">SafeHeap · customer setup</p>
@@ -382,7 +403,31 @@ export default function CustomerSetupPage() {
           Back to demo dashboard
         </a>
       </header>
+      )}
 
+      {embedded ? (
+        <header className="sample-head">
+          <div>
+            <p className="eyebrow">SafeHeap · hardware</p>
+            <h1>Register hardware and watch it report</h1>
+            <p className="sample-lede">
+              Only registered hardware can upload telemetry. Every accepted packet updates the sphere&apos;s last
+              report and latest reading, and this table refreshes on its own every few seconds.
+            </p>
+          </div>
+        </header>
+      ) : null}
+      {embedded && error ? <p className="sample-error">{error}</p> : null}
+      {embedded && !authLoading && !user ? (
+        <p className="sample-empty">
+          <button className="btn btn-primary" onClick={() => beginLogin("/customer-setup.html")}>
+            Sign in
+          </button>{" "}
+          to register hardware. No membership step is needed.
+        </p>
+      ) : null}
+
+      {embedded ? null : (
       <div className="sample-card" style={{ marginBottom: "var(--s6)" }}>
         <div className="sample-card-head">
           <div>
@@ -432,6 +477,7 @@ export default function CustomerSetupPage() {
         ) : null}
         {error ? <p className="sample-error">{error}</p> : null}
       </div>
+      )}
 
       <div className="sample-grid">
         <section className="sample-card">
