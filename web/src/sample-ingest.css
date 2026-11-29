@@ -6,7 +6,32 @@
 
 /* The hardware workspace is also a tab of the main app, which already pads. */
 .sample-embedded {
+  max-width: 100%;
   padding: var(--s6) 0 var(--s12);
+}
+
+/* One column, so the wide sphere table is never squeezed into half the page.
+   Cards scroll sideways instead of pushing the page out of bounds. */
+.sample-embedded .sample-grid {
+  grid-template-columns: 1fr;
+}
+
+.sample-embedded .sample-card {
+  overflow-x: auto;
+}
+
+.sample-embedded .sample-head h1 {
+  font-size: clamp(1.45rem, 2.1vw, 1.95rem);
+  line-height: 1.2;
+}
+
+.sample-embedded .sample-head {
+  align-items: flex-start;
+}
+
+/* Six counters no longer leave an empty fifth slot on a narrow screen. */
+.sample-embedded .sample-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
 }
 
 .sample-head {
@@ -163,6 +188,18 @@
   width: 100%;
   border-collapse: collapse;
   font-size: var(--t-sm);
+  /* Readings and timestamps line up in columns when digits are the same width. */
+  font-variant-numeric: tabular-nums;
+}
+
+.sample-table th,
+.sample-table td + td {
+  white-space: nowrap;
+}
+
+.sample-table td:last-child .sample-actions {
+  margin-top: 0;
+  flex-wrap: nowrap;
 }
 
 .sample-table th,
