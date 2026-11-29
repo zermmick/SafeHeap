@@ -522,7 +522,6 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                 min={1}
                 max={500}
                 required
-                placeholder="Enter count"
                 value={form.plannedSpheres}
                 onChange={(event) => patchForm({ plannedSpheres: event.target.value })}
               />
@@ -596,7 +595,6 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                 <span>Stable hardware ID</span>
                 <input
                   value={hardwareId}
-                  placeholder="SPHERE-0142"
                   onChange={(event) => setHardwareId(event.target.value)}
                 />
               </label>

@@ -136,7 +136,7 @@ h3 { margin-bottom: var(--s1); font-size: var(--t-md); font-weight: 600; line-he
 }
 
 .topbar-inner {
-  display: flex; align-items: center; gap: var(--s6);
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3) var(--s6);
   max-width: 1240px; margin: 0 auto; padding: var(--s3) var(--s5);
 }
 
