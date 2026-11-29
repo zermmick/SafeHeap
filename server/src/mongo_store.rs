@@ -10,6 +10,7 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::CustomerReading;
 use crate::data::{
     CustomerBatchRecord, CustomerGatewayRecord, CustomerMembership, CustomerSphereRecord,
     GatewayStatus, TenantId, reading_dedupe_key,
@@ -180,7 +181,7 @@ fn reading_document(
         boot_id: boot.map(str::to_string),
         seq,
         captured_at_ms: telemetry.captured_at_epoch_ms,
-        risk_level: telemetry.risk_level.map(|level| format!("{level:?}")),
+        risk_level: telemetry.risk_level.map(heap::risk_level_label),
         moisture: telemetry.moisture_wet_basis_pct,
         temperature: telemetry.temperature_c,
         telemetry,
@@ -512,6 +513,68 @@ impl MongoStore {
             return Err("sphere tenant does not match the requested tenant".to_string());
         }
         self.register_customer_sphere(sphere).await
+    }
+
+    /// Latest reading per node for one customer batch, so the customer UI can
+    /// show the measured values instead of only a last-report timestamp.
+    pub async fn latest_customer_readings_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+    ) -> Result<Vec<CustomerReading>, String> {
+        let mut cursor = self
+            .readings
+            .find(doc! {
+                "batchId": batch_id,
+                "batchKind": "customer",
+                "tenantId": tenant_id.as_str(),
+            })
+            .limit(2000)
+            .await
+            .map_err(|_| "MongoDB reading query failed".to_string())?;
+        let mut latest: Vec<CustomerReading> = Vec::new();
+        while let Some(reading) = cursor
+            .try_next()
+            .await
+            .map_err(|_| "MongoDB reading cursor failed".to_string())?
+        {
+            let risk_level = reading
+                .telemetry
+                .risk_level
+                .map(heap::risk_level_label)
+                .or(reading.risk_level.clone());
+            let candidate = CustomerReading {
+                node_id: reading.node_id.clone(),
+                seq: reading.seq,
+                moisture_wet_basis_pct: reading
+                    .telemetry
+                    .moisture_wet_basis_pct
+                    .or(reading.moisture),
+                temperature_c: reading.telemetry.temperature_c.or(reading.temperature),
+                humidity_pct: reading.telemetry.humidity_pct,
+                risk_level,
+                captured_at_ms: reading
+                    .telemetry
+                    .captured_at_epoch_ms
+                    .or(reading.captured_at_ms),
+                received_at_ms: reading.received_at_ms,
+            };
+            match latest
+                .iter_mut()
+                .find(|item| item.node_id == candidate.node_id)
+            {
+                Some(existing) => {
+                    if (candidate.seq, candidate.received_at_ms)
+                        > (existing.seq, existing.received_at_ms)
+                    {
+                        *existing = candidate;
+                    }
+                }
+                None => latest.push(candidate),
+            }
+        }
+        latest.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        Ok(latest)
     }
 
     pub async fn delete_customer_sphere_for_tenant(

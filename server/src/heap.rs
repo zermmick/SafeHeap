@@ -33,6 +33,15 @@ pub enum RiskLevel {
     Critical,
 }
 
+/// The wire label for a risk level (`NORMAL`, `RISK`, ...), matching the serde
+/// form the firmware contract and the dashboards use.
+pub fn risk_level_label(level: RiskLevel) -> String {
+    serde_json::to_value(level)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "UNKNOWN".to_string())
+}
+
 /// Where a risk value came from. The hub is authoritative; the server only
 /// derives a value for legacy v1 uploads that have no hub decision.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
