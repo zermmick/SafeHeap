@@ -57,6 +57,17 @@ export default function App() {
   const [collectBusy, setCollectBusy] = useState(false);
   const [ping, setPing] = useState<PingFlash | null>(null);
 
+  // Follow a hash typed into an already-open tab (a fresh load reads it in
+  // initialTab, but same-page hash changes never remount React).
+  useEffect(() => {
+    function syncFromHash() {
+      if (window.location.hash === "#hardware") setTab("hardware");
+      else if (window.location.hash === "") setTab("yard");
+    }
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, []);
+
   // Keep the address bar in step so the hardware workspace can be linked to.
   useEffect(() => {
     const next = tab === "hardware" ? "#hardware" : "";
