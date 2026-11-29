@@ -16,14 +16,16 @@ import ExporterView from "./components/ExporterView";
 import MethodView from "./components/MethodView";
 import Certificate from "./components/Certificate";
 import SimulationView from "./components/SimulationView";
+import CustomerSetupPage from "./components/CustomerSetupPage";
 
-type Tab = "yard" | "worker" | "exporter" | "simulation" | "method";
+type Tab = "yard" | "worker" | "exporter" | "hardware" | "simulation" | "method";
 type LoadState = "loading" | "ready" | "waking" | "error";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "yard", label: "Yard monitor" },
   { id: "worker", label: "Worker tab" },
   { id: "exporter", label: "Exporter portal" },
+  { id: "hardware", label: "Hardware" },
   { id: "simulation", label: "Simulation" },
   { id: "method", label: "How it works" },
 ];
@@ -33,8 +35,12 @@ const POLL_MS = 4000;
 const WAKE_WINDOW_MS = 90_000;
 const WAKE_RETRY_MS = 5_000;
 
+function initialTab(): Tab {
+  return window.location.hash === "#hardware" ? "hardware" : "yard";
+}
+
 export default function App() {
-  const [tab, setTab] = useState<Tab>("yard");
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [mode, setMode] = useState<Mode>("copra");
   const [frame, setFrame] = useState(72);
   const [selected, setSelected] = useState("");
@@ -50,6 +56,14 @@ export default function App() {
   const [demoBusy, setDemoBusy] = useState(false);
   const [collectBusy, setCollectBusy] = useState(false);
   const [ping, setPing] = useState<PingFlash | null>(null);
+
+  // Keep the address bar in step so the hardware workspace can be linked to.
+  useEffect(() => {
+    const next = tab === "hardware" ? "#hardware" : "";
+    if (window.location.hash !== next) {
+      window.history.replaceState(null, "", next || window.location.pathname);
+    }
+  }, [tab]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -264,9 +278,6 @@ export default function App() {
           </nav>
 
           <div className="top-actions">
-            <a className="btn btn-ghost" href="/customer-setup.html">
-              Customer setup
-            </a>
             <span className={`demo-pill ${loadState}`} title="API and database health">
               <span
                 className={`status-dot ${statusTone}`}
@@ -286,7 +297,7 @@ export default function App() {
       </header>
 
       <main id="main">
-        {loadState === "error" && (
+        {tab !== "hardware" && loadState === "error" && (
           <div className="view">
             <section className="panel state-panel" role="alert">
               <p className="eyebrow">API unavailable</p>
@@ -308,7 +319,7 @@ export default function App() {
           </div>
         )}
 
-        {loadState === "waking" && !data && (
+        {tab !== "hardware" && loadState === "waking" && !data && (
           <div className="view">
             <section className="panel state-panel state-waking" aria-live="polite">
               <p className="eyebrow">Waking up</p>
@@ -337,7 +348,7 @@ export default function App() {
           </div>
         )}
 
-        {loadState === "loading" && !data && (
+        {tab !== "hardware" && loadState === "loading" && !data && (
           <div className="view">
             <section className="panel state-panel" aria-live="polite">
               <p className="eyebrow">Connecting</p>
@@ -350,7 +361,9 @@ export default function App() {
           </div>
         )}
 
-        {data && loadState !== "error" && (
+        {tab === "hardware" && <CustomerSetupPage embedded />}
+
+        {data && loadState !== "error" && tab !== "hardware" && (
           <>
             {tab === "yard" && (
               <YardView

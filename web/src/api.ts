@@ -281,8 +281,10 @@ export async function ingest(body: IngestRequest, token?: string): Promise<Inges
 function customerHeaders(customerId: string, mutating = false): Record<string, string> {
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    "x-safeheap-customer-id": customerId,
   };
+  // An empty id means "use the open workspace": the API resolves the tenant
+  // from the session, so no membership lookup is needed in the browser.
+  if (customerId.trim()) headers["x-safeheap-customer-id"] = customerId;
   if (mutating) {
     const csrf = csrfCookie();
     if (!csrf) throw new Error("CSRF token is missing. Sign in again and retry.");
