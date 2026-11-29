@@ -2598,7 +2598,7 @@ async fn auth_callback(
         .client
         .exchange_code(AuthorizationCode::new(code))
         .map_err(|err| {
-            tracing::error!(error = %err, "OIDC token exchange could not start");
+            tracing::error!(error = ?err, "OIDC token exchange could not start");
             error(StatusCode::BAD_GATEWAY, "OIDC token exchange failed")
         })?
         .set_pkce_verifier(PkceCodeVerifier::new(pending.pkce_verifier))
@@ -2606,7 +2606,7 @@ async fn auth_callback(
         .request_async(&oidc.http_client)
         .await
         .map_err(|err| {
-            tracing::error!(error = %err, "OIDC token exchange failed");
+            tracing::error!(error = ?err, "OIDC token exchange failed");
             error(StatusCode::BAD_GATEWAY, "OIDC token exchange failed")
         })?;
     let id_token = token_response.id_token().ok_or_else(|| {
@@ -6278,4 +6278,27 @@ async fn main() {
         .expect("bind configured host and port");
     tracing::info!("SafeHeap API listening on http://{addr}");
     axum::serve(listener, app).await.expect("server error");
+}
+
+#[cfg(test)]
+mod auth0_claim_regression {
+    /// Auth0 returns `updated_at` as an RFC 3339 string. `openidconnect` only
+    /// accepts that form when the `accept-rfc3339-timestamps` feature is
+    /// enabled; without it every token exchange fails with "did not match any
+    /// variant of untagged enum Timestamp".
+    #[test]
+    fn rfc3339_updated_at_claim_is_accepted() {
+        let claims: openidconnect::core::CoreIdTokenClaims = serde_json::from_str(
+            r#"{
+                "iss": "https://example.auth0.com/",
+                "sub": "auth0|regression",
+                "aud": "client-id",
+                "exp": 4102444800,
+                "iat": 1700000000,
+                "updated_at": "2026-11-29T13:45:51.377Z"
+            }"#,
+        )
+        .expect("Auth0's RFC 3339 updated_at claim must deserialize");
+        assert_eq!(claims.subject().as_str(), "auth0|regression");
+    }
 }
