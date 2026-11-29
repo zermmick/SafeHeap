@@ -16,6 +16,7 @@ import {
   type CustomerBatchDetail,
   type CustomerCollectionSource,
   type CustomerGateway,
+  type CustomerReading,
 } from "../api";
 import type { CustomerBatchRecord, Mode } from "../data";
 
@@ -31,6 +32,17 @@ function makeBatchId(): string {
 function timeLabel(ms: number | null): string {
   if (ms == null) return "—";
   return new Date(ms).toLocaleString();
+}
+
+function latestReadingLabel(reading: CustomerReading | undefined): string {
+  if (!reading) return "—";
+  const parts: string[] = [];
+  if (reading.moistureWetBasisPct != null) {
+    parts.push(`${reading.moistureWetBasisPct.toFixed(1)}% moisture`);
+  }
+  if (reading.temperatureC != null) parts.push(`${reading.temperatureC.toFixed(1)} °C`);
+  if (reading.riskLevel) parts.push(reading.riskLevel);
+  return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
 export default function CustomerSetupPage() {
@@ -562,7 +574,14 @@ export default function CustomerSetupPage() {
               ) : (
                 <table className="sample-table">
                   <thead>
-                    <tr><th>Hardware ID</th><th>Deployment</th><th>Last report</th><th>Recovery</th><th /></tr>
+                    <tr>
+                      <th>Hardware ID</th>
+                      <th>Deployment</th>
+                      <th>Last report</th>
+                      <th>Latest reading</th>
+                      <th>Recovery</th>
+                      <th />
+                    </tr>
                   </thead>
                   <tbody>
                     {detail.spheres.map((sphere) => (
@@ -575,6 +594,13 @@ export default function CustomerSetupPage() {
                           {sphere.deployedAtMs == null ? "Not deployed" : timeLabel(sphere.deployedAtMs)}
                         </td>
                         <td>{timeLabel(sphere.lastReportingAtMs)}</td>
+                        <td>
+                          {latestReadingLabel(
+                            detail.readings?.find(
+                              (reading) => reading.nodeId === sphere.hardwareId,
+                            ),
+                          )}
+                        </td>
                         <td>
                           {sphere.collectedAtMs == null
                             ? "Not recovered"

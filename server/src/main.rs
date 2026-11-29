@@ -397,12 +397,22 @@ enum AuthStore {
     Memory(MemoryAuthStore),
 }
 
+#[derive(Clone)]
+struct MemoryReading {
+    tenant_id: TenantId,
+    batch_id: String,
+    node_id: String,
+    seq: u64,
+    telemetry: SensorTelemetry,
+    received_at_ms: i64,
+}
+
 #[derive(Default)]
 struct MemoryCustomerData {
     batches: HashMap<String, CustomerBatchRecord>,
     spheres: HashMap<String, CustomerSphereRecord>,
     gateways: HashMap<String, CustomerGatewayRecord>,
-    readings: HashSet<String>,
+    readings: HashMap<String, MemoryReading>,
 }
 
 #[derive(Clone, Default)]
@@ -637,6 +647,52 @@ impl CustomerStore {
                     data.spheres.remove(&id);
                 }
                 Ok(owned)
+            }
+        }
+    }
+
+    async fn latest_customer_readings(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+    ) -> Result<Vec<CustomerReading>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .latest_customer_readings_for_tenant(tenant_id, batch_id)
+                .await
+                .map_err(|_| Self::mongo_error("reading query")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                let mut latest: HashMap<&str, &MemoryReading> = HashMap::new();
+                for reading in data.readings.values().filter(|reading| {
+                    &reading.tenant_id == tenant_id && reading.batch_id == batch_id
+                }) {
+                    latest
+                        .entry(reading.node_id.as_str())
+                        .and_modify(|current| {
+                            if (reading.seq, reading.received_at_ms)
+                                > (current.seq, current.received_at_ms)
+                            {
+                                *current = reading;
+                            }
+                        })
+                        .or_insert(reading);
+                }
+                let mut readings = latest
+                    .into_values()
+                    .map(|reading| CustomerReading {
+                        node_id: reading.node_id.clone(),
+                        seq: reading.seq,
+                        moisture_wet_basis_pct: reading.telemetry.moisture_wet_basis_pct,
+                        temperature_c: reading.telemetry.temperature_c,
+                        humidity_pct: reading.telemetry.humidity_pct,
+                        risk_level: reading.telemetry.risk_level.map(heap::risk_level_label),
+                        captured_at_ms: reading.telemetry.captured_at_epoch_ms,
+                        received_at_ms: reading.received_at_ms,
+                    })
+                    .collect::<Vec<_>>();
+                readings.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+                Ok(readings)
             }
         }
     }
@@ -926,10 +982,34 @@ impl CustomerStore {
                     reading_dedupe_key(batch_id, device_id, boot_id, seq)
                 );
                 let mut data = store.data.lock().map_err(|_| Self::lock_error())?;
-                Ok(data.readings.insert(key))
+                let previous = data.readings.insert(
+                    key,
+                    MemoryReading {
+                        tenant_id: tenant_id.clone(),
+                        batch_id: batch_id.to_string(),
+                        node_id: node_id.to_string(),
+                        seq,
+                        telemetry,
+                        received_at_ms,
+                    },
+                );
+                Ok(previous.is_none())
             }
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerReading {
+    pub node_id: String,
+    pub seq: u64,
+    pub moisture_wet_basis_pct: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub humidity_pct: Option<f64>,
+    pub risk_level: Option<String>,
+    pub captured_at_ms: Option<i64>,
+    pub received_at_ms: i64,
 }
 
 #[derive(Clone)]
@@ -3174,10 +3254,14 @@ async fn get_customer_batch(
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "customer batch not found"))?;
     let spheres = store.customer_spheres(context.tenant_id(), &id).await?;
     let counts: CustomerBatchCounts = customer_counts(&batch, &spheres);
+    let readings = store
+        .latest_customer_readings(context.tenant_id(), &id)
+        .await?;
     Ok(Json(json!({
         "batch": api_customer_record(&batch),
         "spheres": spheres.iter().map(api_customer_record).collect::<Vec<_>>(),
         "counts": counts,
+        "readings": readings,
     })))
 }
 
@@ -4401,6 +4485,78 @@ mod tests {
             StatusCode::FORBIDDEN,
             "the hub list must require an active membership too"
         );
+    }
+
+    #[tokio::test]
+    async fn customer_batch_detail_returns_latest_reading_per_sphere() {
+        let (state, session, csrf, _, _) = provisioned_test_identity(&["customer-a"]).await;
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let headers = selected_tenant_headers(&session, &csrf, "customer-a");
+
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                headers.clone(),
+                json!({
+                    "batchId": "READ-BATCH",
+                    "customer": "Customer A",
+                    "heap": "Heap A",
+                    "yard": "Yard A",
+                    "cropMode": "copra",
+                    "plannedSpheres": 2
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+
+        let store = state.customer_store();
+        let tenant = TenantId::parse("customer-a").unwrap();
+        for (seq, moisture) in [(1u64, 11.0), (2u64, 12.5)] {
+            let telemetry: SensorTelemetry = serde_json::from_value(json!({
+                "moistureWetBasisPct": moisture,
+                "temperatureC": 34.0,
+                "riskLevel": "NORMAL",
+                "capturedAtEpochMs": heap::now_ms()
+            }))
+            .unwrap();
+            store
+                .store_customer_reading(
+                    &tenant,
+                    "READ-BATCH",
+                    "SPHERE-R1",
+                    "SPHERE-R1",
+                    Some("boot-1"),
+                    seq,
+                    telemetry,
+                    heap::now_ms(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let detail = response_json(
+            auth_request(
+                &app,
+                Method::GET,
+                "/api/customer/batches/READ-BATCH",
+                headers,
+            )
+            .await,
+        )
+        .await;
+        let readings = detail["readings"].as_array().expect("readings array");
+        assert_eq!(
+            readings.len(),
+            1,
+            "only the latest reading per sphere is kept"
+        );
+        assert_eq!(readings[0]["nodeId"], "SPHERE-R1");
+        assert_eq!(readings[0]["moistureWetBasisPct"], json!(12.5));
+        assert_eq!(readings[0]["riskLevel"], "NORMAL");
     }
 
     #[tokio::test]

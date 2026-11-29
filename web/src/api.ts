@@ -91,10 +91,22 @@ export interface RegisterCustomerSphereRequest {
 
 export type CustomerCollectionSource = "QR" | "NFC" | "GATEWAY" | "MANUAL";
 
+export interface CustomerReading {
+  nodeId: string;
+  seq: number;
+  moistureWetBasisPct: number | null;
+  temperatureC: number | null;
+  humidityPct: number | null;
+  riskLevel: RiskLevel | null;
+  capturedAtMs: number | null;
+  receivedAtMs: number;
+}
+
 export interface CustomerBatchDetail {
   batch: CustomerBatchRecord;
   spheres: CustomerSphereRecord[];
   counts: CustomerBatchCounts;
+  readings?: CustomerReading[];
 }
 
 export interface CustomerSphereMutation {
