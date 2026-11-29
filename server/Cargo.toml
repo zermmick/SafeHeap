@@ -16,7 +16,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mongodb = "=3.8.2"
 futures-util = "0.3"
 dotenvy = "0.15"
-openidconnect = "4.1"
+openidconnect = { version = "4.1", features = ["accept-rfc3339-timestamps"] }
 rand = "0.8"
 
 [dev-dependencies]
