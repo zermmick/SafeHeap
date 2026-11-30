@@ -101,14 +101,14 @@ pub enum Status {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Batch {
-    pub id: &'static str,
-    pub yard: &'static str,
-    pub crop: &'static str,
-    pub started: &'static str,
+    pub id: String,
+    pub yard: String,
+    pub crop: String,
+    pub started: String,
     pub weight_kg: u32,
     pub nodes: u32,
-    pub hash: &'static str,
-    pub calibration: &'static str,
+    pub hash: String,
+    pub calibration: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -358,14 +358,14 @@ pub const BATCH_ID: &str = "POLLACHI-2026-11-B04";
 
 pub fn batch(mode: Mode) -> Batch {
     Batch {
-        id: BATCH_ID,
-        yard: "Pollachi · Yard 03",
-        crop: mode.crop(),
-        started: "20 Nov 2026, 06:40",
+        id: BATCH_ID.to_string(),
+        yard: "Pollachi · Yard 03".to_string(),
+        crop: mode.crop().to_string(),
+        started: "20 Nov 2026, 06:40".to_string(),
         weight_kg: 6000,
         nodes: 27,
-        hash: "Not generated",
-        calibration: "Not reported by hardware",
+        hash: "Not generated".to_string(),
+        calibration: "Not reported by hardware".to_string(),
     }
 }
 

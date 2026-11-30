@@ -14,5 +14,7 @@ services:
         value: safeheap
       - key: SAFEHEAP_REQUIRE_MONGODB
         value: "true"
+      - key: SAFEHEAP_ENABLE_DEMO_MUTATIONS
+        value: "true"
       - key: SAFEHEAP_HOST
         value: 0.0.0.0
