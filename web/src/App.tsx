@@ -51,6 +51,7 @@ export default function App() {
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [batchId, setBatchId] = useState("");
   const knownBatchIds = useRef<Set<string>>(new Set());
+  const seeded = useRef(false);
   const [storage, setStorage] = useState<"mongodb" | "local-json" | "unavailable" | "unknown">("unknown");
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [error, setError] = useState("");
@@ -63,18 +64,24 @@ export default function App() {
   const [ping, setPing] = useState<PingFlash | null>(null);
 
   /**
-   * One yard, one selected batch. A batch created in the Hardware tab takes
-   * over as soon as this list sees it, but a batch the visitor picked by hand
-   * is never replaced.
+   * One yard, one selected batch. The 27-slot demo fixture is the default, so
+   * an empty yard on first load shows the full board instead of the oldest test
+   * batch. A batch registered while the tab is open takes over, but a batch the
+   * visitor picked by hand is never replaced.
    */
   function adoptBatches(list: BatchSummary[]) {
+    const firstList = !seeded.current;
     const added = list.find((batch) => !batch.demo && !knownBatchIds.current.has(batch.id));
     list.forEach((batch) => knownBatchIds.current.add(batch.id));
+    seeded.current = true;
     setBatches(list);
     setBatchId((current) => {
-      if (!current || !list.some((batch) => batch.id === current)) return list[0]?.id ?? "";
-      const selected = list.find((batch) => batch.id === current);
-      return added && selected?.demo ? added.id : current;
+      if (!current || !list.some((batch) => batch.id === current)) {
+        return (list.find((batch) => batch.demo) ?? list[0])?.id ?? "";
+      }
+      // Only a batch registered during this session moves the yard; the batches
+      // that already existed when the tab opened stay where they are.
+      return added && !firstList ? added.id : current;
     });
   }
 
