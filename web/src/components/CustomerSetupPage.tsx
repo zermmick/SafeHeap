@@ -264,7 +264,9 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
   }
 
   async function handleRegister() {
-    if (!tenantId || !selectedId || !hardwareId.trim()) return;
+    // Signed-out visitors work in the API's open workspace, so an empty tenant
+    // is not a reason to skip the request.
+    if (!selectedId || !hardwareId.trim()) return;
     setBusy(true);
     setError("");
     try {
