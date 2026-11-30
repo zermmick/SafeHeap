@@ -553,6 +553,7 @@ impl MongoStore {
                 temperature_c: reading.telemetry.temperature_c.or(reading.temperature),
                 humidity_pct: reading.telemetry.humidity_pct,
                 risk_level,
+                risk_index: reading.telemetry.edge_risk_index,
                 captured_at_ms: reading
                     .telemetry
                     .captured_at_epoch_ms

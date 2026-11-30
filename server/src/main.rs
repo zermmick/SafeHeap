@@ -687,6 +687,7 @@ impl CustomerStore {
                         temperature_c: reading.telemetry.temperature_c,
                         humidity_pct: reading.telemetry.humidity_pct,
                         risk_level: reading.telemetry.risk_level.map(heap::risk_level_label),
+                        risk_index: reading.telemetry.edge_risk_index,
                         captured_at_ms: reading.telemetry.captured_at_epoch_ms,
                         received_at_ms: reading.received_at_ms,
                     })
@@ -1008,6 +1009,9 @@ pub struct CustomerReading {
     pub temperature_c: Option<f64>,
     pub humidity_pct: Option<f64>,
     pub risk_level: Option<String>,
+    /// Hub risk index, kept so a projected batch can report the same one
+    /// number the fixed demo batch reports.
+    pub risk_index: Option<f64>,
     pub captured_at_ms: Option<i64>,
     pub received_at_ms: i64,
 }
@@ -1788,7 +1792,9 @@ async fn get_batch(
     Query(query): Query<BatchQuery>,
 ) -> Result<Json<data::BatchResponse>, ApiError> {
     if id != BATCH_ID {
-        return Err(error(StatusCode::NOT_FOUND, "batch not found"));
+        // One batch, one yard: a customer batch is projected into the same
+        // response shape rather than giving the frontend a second reader.
+        return project_customer_batch(&state, &id).await.map(Json);
     }
     let mode = query.mode.unwrap_or_default();
     let wet = query.wet.unwrap_or(false);
@@ -1806,6 +1812,321 @@ async fn get_batch(
         data::response(mode, wet, nodes, totem, collection, gateway)
     };
     Ok(Json(response))
+}
+
+/// Project one customer batch into the yard's single response type.
+///
+/// Customer records are keyed by hardware ID; the yard is keyed by lattice
+/// slot. Registered spheres therefore take slots in registration order and
+/// the latest reading is looked up by hardware ID at read time, so nothing is
+/// copied or migrated. Public, but scoped to the open workspace tenant: another
+/// tenant's batch is indistinguishable from a missing one here.
+async fn project_customer_batch(
+    state: &AppState,
+    id: &str,
+) -> Result<data::BatchResponse, ApiError> {
+    let store = state.customer_store();
+    let batch = store
+        .customer_batch_any(id)
+        .await?
+        .filter(|batch| batch.tenant_id.as_ref() == Some(&state.open_tenant))
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "batch not found"))?;
+    let tenant_id = state.open_tenant.clone();
+    let mut spheres = store.customer_spheres(&tenant_id, id).await?;
+    // Registration order, not storage order, so a reload never moves a sphere
+    // to a different lattice slot.
+    spheres.sort_by(|left, right| {
+        (left.registered_at_ms, left.hardware_id.as_str())
+            .cmp(&(right.registered_at_ms, right.hardware_id.as_str()))
+    });
+    let readings = store.latest_customer_readings(&tenant_id, id).await?;
+    let by_device: HashMap<&str, &CustomerReading> = readings
+        .iter()
+        .map(|reading| (reading.node_id.as_str(), reading))
+        .collect();
+
+    let nodes: Vec<SphereNode> = heap::layout()
+        .iter()
+        .enumerate()
+        .map(|(slot, spec)| {
+            let sphere = spheres.get(slot);
+            let reading = sphere
+                .and_then(|sphere| by_device.get(sphere.hardware_id.as_str()).copied());
+            projected_node(spec, sphere, reading)
+        })
+        .collect();
+
+    let mode = batch.crop_mode;
+    let deployed = spheres
+        .iter()
+        .filter(|sphere| sphere.deployed_at_ms.is_some())
+        .count();
+    let counts = data::BatchCounts {
+        planned: batch.planned_spheres as usize,
+        assigned: Some(spheres.len()),
+        deployed: Some(deployed),
+        reporting: nodes.iter().filter(|node| node.detected).count(),
+        collected: nodes.iter().filter(|node| node.collected).count(),
+        still_to_recover: Some(
+            spheres
+                .iter()
+                .filter(|sphere| {
+                    sphere.deployed_at_ms.is_some() && sphere.collected_at_ms.is_none()
+                })
+                .count(),
+        ),
+    };
+    let reported_risk: Vec<f64> = readings
+        .iter()
+        .filter_map(|reading| reading.risk_index)
+        .filter(|value| value.is_finite())
+        .collect();
+    let risk = if reported_risk.is_empty() {
+        None
+    } else {
+        let mean = reported_risk.iter().sum::<f64>() / reported_risk.len() as f64;
+        Some(mean.round().clamp(0.0, 100.0) as u32)
+    };
+
+    // No physical totem or recovery flow is wired to a customer batch yet, so
+    // the totem reports the projected readings and never a demo transition.
+    let totem = heap::totem(
+        &nodes,
+        heap::realert_timeout(&HeapRuntime::default()),
+        false,
+    );
+    let collection = heap::collection_summary(&nodes);
+
+    Ok(data::BatchResponse {
+        batch: data::Batch {
+            id: batch.id.clone(),
+            yard: batch.yard.clone(),
+            crop: data::band(mode).label.clone(),
+            started: format_utc_ms(batch.created_at_ms),
+            weight_kg: batch.weight_kg.unwrap_or(0),
+            nodes: batch.planned_spheres,
+            hash: "Not generated".to_string(),
+            calibration: "Not reported by hardware".to_string(),
+        },
+        zones: projected_zones(mode, &nodes),
+        nodes,
+        totem,
+        collection,
+        counts,
+        gateway: projected_gateway(state, &tenant_id).await?,
+        mesh: heap::mesh(),
+        // No measured history exists for a customer batch yet; an empty series
+        // is honest, a synthetic decay curve would not be.
+        curve: Vec::new(),
+        risk,
+        mode: mode.as_str(),
+    })
+}
+
+fn projected_node(
+    spec: &heap::NodeSpec,
+    sphere: Option<&CustomerSphereRecord>,
+    reading: Option<&CustomerReading>,
+) -> SphereNode {
+    let offset = heap::offset_m(spec.grid);
+    let distance = (offset[0].powi(2) + offset[1].powi(2) + offset[2].powi(2)).sqrt();
+    let moisture = reading.and_then(|reading| reading.moisture_wet_basis_pct);
+    let risk_level = reading
+        .and_then(|reading| reading.risk_level.as_deref())
+        .map(risk_level_from_label)
+        .unwrap_or(RiskLevel::Unknown);
+    let telemetry = sphere.map(|sphere| SensorTelemetry {
+        hardware_id: Some(sphere.hardware_id.clone()),
+        moisture_wet_basis_pct: moisture,
+        temperature_c: reading.and_then(|reading| reading.temperature_c),
+        humidity_pct: reading.and_then(|reading| reading.humidity_pct),
+        risk_level: (risk_level != RiskLevel::Unknown).then_some(risk_level),
+        captured_at_epoch_ms: reading.and_then(|reading| reading.captured_at_ms),
+        ..SensorTelemetry::default()
+    });
+    let collected_at_ms = sphere.and_then(|sphere| sphere.collected_at_ms);
+    SphereNode {
+        id: spec.id.clone(),
+        zone: spec.zone,
+        layer: spec.layer,
+        grid: spec.grid,
+        position: spec.position,
+        offset_m: offset,
+        distance_m: distance,
+        host: spec.grid == heap::HOST_GRID,
+        moisture,
+        temperature: reading.and_then(|reading| reading.temperature_c),
+        telemetry,
+        risk_level,
+        risk_source: if reading.is_some_and(|reading| reading.risk_level.is_some()) {
+            heap::RiskSource::Hub
+        } else if moisture.is_some() {
+            heap::RiskSource::Legacy
+        } else {
+            heap::RiskSource::Unknown
+        },
+        device_id: sphere.map(|sphere| sphere.hardware_id.clone()),
+        boot_id: None,
+        seq: reading.map(|reading| reading.seq),
+        captured_at_ms: reading.and_then(|reading| reading.captured_at_ms),
+        received_at_ms: reading.map(|reading| reading.received_at_ms),
+        timestamp_quality: None,
+        quality_flags: Vec::new(),
+        calculation_version: None,
+        simulated: false,
+        raked: false,
+        raked_at_ms: None,
+        moisture_at_rake: None,
+        detected: reading.is_some(),
+        last_seen_ms: reading
+            .map(|reading| reading.received_at_ms)
+            .or_else(|| sphere.and_then(|sphere| sphere.last_reporting_at_ms)),
+        collected: collected_at_ms.is_some(),
+        collected_at_ms,
+        collection_source: sphere
+            .and_then(|sphere| collection_source_from(sphere.collection_source.as_deref())),
+    }
+}
+
+/// A plan cell's live values: the mean of the slots in that cell that have
+/// reported. A cell with no reading keeps zeroed values rather than borrowing
+/// the demo fixture's sample numbers, so nothing fabricated reaches a real
+/// batch. The yard only reads these for cell names and positions.
+fn projected_zones(mode: Mode, nodes: &[SphereNode]) -> Vec<data::Zone> {
+    let mut zones = data::zones(mode, false);
+    for zone in &mut zones {
+        let reported: Vec<&SphereNode> = nodes
+            .iter()
+            .filter(|node| node.zone == zone.id && node.detected)
+            .collect();
+        if reported.is_empty() {
+            zone.temp = 0.0;
+            zone.rh = 0;
+            zone.emc = 0.0;
+            zone.pads = 0;
+            zone.battery = 0.0;
+            zone.rssi = 0;
+            zone.status = data::Status::Green;
+            continue;
+        }
+        let mean = |values: Vec<f64>| -> Option<f64> {
+            (!values.is_empty())
+                .then(|| values.iter().sum::<f64>() / values.len() as f64)
+        };
+        if let Some(temp) = mean(reported.iter().filter_map(|node| node.temperature).collect()) {
+            zone.temp = (temp * 10.0).round() / 10.0;
+        }
+        if let Some(rh) = mean(
+            reported
+                .iter()
+                .filter_map(|node| node.telemetry.as_ref()?.humidity_pct)
+                .collect(),
+        ) {
+            zone.rh = rh.round().clamp(0.0, 100.0) as u32;
+        }
+        let moisture = mean(reported.iter().filter_map(|node| node.moisture).collect());
+        zone.emc = moisture.map_or(0.0, |value| (value * 10.0).round() / 10.0);
+        zone.status = moisture.map_or(data::Status::Green, |value| mode.status(value));
+        zone.pads = reported
+            .iter()
+            .filter_map(|node| node.telemetry.as_ref()?.pads_contact)
+            .map(|pads| pads.iter().filter(|contact| **contact).count() as u8)
+            .max()
+            .unwrap_or(0);
+        if let Some(battery) = mean(
+            reported
+                .iter()
+                .filter_map(|node| node.telemetry.as_ref()?.battery_v)
+                .collect(),
+        ) {
+            zone.battery = (battery * 100.0).round() / 100.0;
+        }
+        if let Some(rssi) = mean(
+            reported
+                .iter()
+                .filter_map(|node| node.telemetry.as_ref()?.rssi_dbm.map(f64::from))
+                .collect(),
+        ) {
+            zone.rssi = rssi.round() as i32;
+        }
+    }
+    zones
+}
+
+async fn projected_gateway(
+    state: &AppState,
+    tenant_id: &TenantId,
+) -> Result<GatewayState, ApiError> {
+    let gateways = state.customer_store().customer_gateways(tenant_id).await?;
+    let latest = gateways
+        .iter()
+        .filter(|gateway| gateway.status == GatewayStatus::Active)
+        .max_by_key(|gateway| gateway.last_seen_at_ms.unwrap_or(i64::MIN));
+    Ok(match latest {
+        Some(gateway) => GatewayState {
+            hub_id: Some(gateway.hub_id.clone()),
+            hub_boot_id: None,
+            received_at_ms: gateway.last_seen_at_ms,
+            firmware_version: gateway.firmware_version.clone(),
+            wifi_online: None,
+            storage_healthy: None,
+            queue_depth: gateway.queue_depth,
+        },
+        None => GatewayState::default(),
+    })
+}
+
+fn risk_level_from_label(label: &str) -> RiskLevel {
+    match label.trim().to_ascii_uppercase().as_str() {
+        "NORMAL" => RiskLevel::Normal,
+        "RISK" => RiskLevel::Risk,
+        "CRITICAL" => RiskLevel::Critical,
+        _ => RiskLevel::Unknown,
+    }
+}
+
+fn collection_source_from(label: Option<&str>) -> Option<CollectionSource> {
+    match label?.trim().to_ascii_uppercase().as_str() {
+        "QR" => Some(CollectionSource::Qr),
+        "NFC" => Some(CollectionSource::Nfc),
+        "GATEWAY" => Some(CollectionSource::Gateway),
+        "DEMO" => Some(CollectionSource::Demo),
+        "MANUAL" => Some(CollectionSource::Manual),
+        _ => None,
+    }
+}
+
+/// Civil UTC time (`20 Nov 2026, 06:40`) from epoch milliseconds. Kept local so
+/// the API binary does not grow a date-time dependency for one label.
+fn format_utc_ms(ms: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = ms.div_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let into_day = seconds.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{day} {} {year}, {:02}:{:02}",
+        MONTHS[(month - 1) as usize],
+        into_day / 3_600,
+        (into_day % 3_600) / 60
+    )
 }
 
 #[derive(serde::Serialize)]
@@ -5782,6 +6103,98 @@ mod tests {
             .await
             .unwrap();
         (state, credential)
+    }
+
+    async fn public_get(app: &Router, uri: &str) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn registered_sphere_is_projected_onto_the_yard() {
+        let (state, _credential) =
+            seeded_gateway_state("customer-a", "customer-a", "customer-a").await;
+        let tenant = TenantId::parse("customer-a").unwrap();
+        state
+            .customer_store()
+            .store_customer_reading(
+                &tenant,
+                "HEAP-1",
+                "SPH-1",
+                "SPH-1",
+                None,
+                9,
+                SensorTelemetry {
+                    hardware_id: Some("SPH-1".to_string()),
+                    moisture_wet_basis_pct: Some(13.4),
+                    temperature_c: Some(33.5),
+                    humidity_pct: Some(78.0),
+                    risk_level: Some(RiskLevel::Risk),
+                    edge_risk_index: Some(61.0),
+                    captured_at_epoch_ms: Some(1_000),
+                    ..SensorTelemetry::default()
+                },
+                2_000,
+            )
+            .await
+            .unwrap();
+
+        let app = Router::new().nest("/api", api_router(state));
+        let response = public_get(&app, "/api/batches/HEAP-1").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+
+        assert_eq!(body["batch"]["id"], "HEAP-1");
+        assert_eq!(body["mode"], "copra");
+        assert_eq!(body["risk"], 61);
+        assert_eq!(body["nodes"].as_array().unwrap().len(), heap::layout().len());
+
+        let seated = &body["nodes"][0];
+        assert_eq!(seated["id"], "A1-1");
+        assert_eq!(seated["detected"], true);
+        assert_eq!(seated["deviceId"], "SPH-1");
+        assert_eq!(seated["moisture"], 13.4);
+        assert_eq!(seated["riskLevel"], "RISK");
+        assert_eq!(seated["riskSource"], "hub");
+        assert_eq!(body["nodes"][1]["detected"], false);
+
+        assert_eq!(body["counts"]["assigned"], 1);
+        assert_eq!(body["counts"]["reporting"], 1);
+        assert_eq!(body["collection"]["detected"], 1);
+        // Only the reported plan cell carries values; an unread cell must not
+        // inherit the demo fixture's sample numbers.
+        assert_eq!(body["zones"][0]["id"], "A1");
+        assert_eq!(body["zones"][0]["emc"], 13.4);
+        assert_eq!(body["zones"][1]["emc"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn another_tenants_batch_is_not_projected_publicly() {
+        let (state, _credential) =
+            seeded_gateway_state("customer-b", "customer-b", "customer-b").await;
+        let app = Router::new().nest("/api", api_router(state));
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/batches/HEAP-1").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route_status(&app, Method::GET, "/api/batches/DOES-NOT-EXIST").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn batch_timestamps_render_as_civil_utc() {
+        assert_eq!(format_utc_ms(0), "1 Jan 1970, 00:00");
+        assert_eq!(format_utc_ms(1_795_000_000_000), "18 Nov 2026, 11:06");
     }
 
     #[test]
