@@ -74,7 +74,9 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
     user?.memberships.filter((membership) => membership.status === "active") ?? [];
   // Signing in is all the hardware workspace needs: when the account has no
   // admin-provisioned membership the API resolves the open workspace tenant.
-  const workspaceReady = embedded ? Boolean(user) : Boolean(user && tenantId);
+  // The embedded Hardware tab needs no account: signed-out visitors work in the
+  // API's open demo workspace. The separate setup page keeps requiring sign-in.
+  const workspaceReady = embedded ? !authLoading : Boolean(user && tenantId);
   const canManage = !authLoading && workspaceReady;
 
   useEffect(() => {
@@ -206,7 +208,7 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
 
   async function handleCreate() {
     if (!workspaceReady) {
-      setError("Sign in to register hardware");
+      setError("Choose a customer to register hardware");
       return;
     }
     const plannedText = form.plannedSpheres.trim();
@@ -418,12 +420,11 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
         </header>
       ) : null}
       {embedded && error ? <p className="sample-error">{error}</p> : null}
-      {embedded && !authLoading && !user ? (
+      {embedded && !authLoading ? (
         <p className="sample-empty">
-          <button className="btn btn-primary" onClick={() => beginLogin("/customer-setup.html")}>
-            Sign in
-          </button>{" "}
-          to register hardware. No membership step is needed.
+          {user
+            ? "Signed in. These batches and spheres belong to the open demo workspace."
+            : "Signed out · open demo workspace. Batches and spheres you add here are visible to everyone on this demo."}
         </p>
       ) : null}
 

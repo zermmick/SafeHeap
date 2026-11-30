@@ -16,7 +16,16 @@ import type {
   Zone,
 } from "./data";
 
-export const BATCH_ID = "POLLACHI-2026-11-B04";
+export interface BatchSummary {
+  id: string;
+  customer: string;
+  heap: string;
+  yard: string;
+  cropMode: Mode;
+  plannedSpheres: number;
+  createdAtMs: number;
+  demo: boolean;
+}
 
 export interface BatchResponse {
   batch: BatchMeta;
@@ -231,9 +240,18 @@ export async function logoutCurrentUser(): Promise<void> {
   }
 }
 
-export async function fetchBatch(mode: Mode, signal?: AbortSignal): Promise<BatchResponse> {
+export async function listBatches(signal?: AbortSignal): Promise<{ batches: BatchSummary[] }> {
+  const response = await fetch(apiUrl("/api/batches"), { signal });
+  return parse(response);
+}
+
+export async function fetchBatch(
+  id: string,
+  mode: Mode,
+  signal?: AbortSignal,
+): Promise<BatchResponse> {
   const query = new URLSearchParams({ mode });
-  const response = await fetch(apiUrl(`/api/batches/${BATCH_ID}?${query}`), { signal });
+  const response = await fetch(apiUrl(`/api/batches/${encodeURIComponent(id)}?${query}`), { signal });
   return parse<BatchResponse>(response);
 }
 
@@ -285,10 +303,11 @@ function customerHeaders(customerId: string, mutating = false): Record<string, s
   // An empty id means "use the open workspace": the API resolves the tenant
   // from the session, so no membership lookup is needed in the browser.
   if (customerId.trim()) headers["x-safeheap-customer-id"] = customerId;
+  // A signed-in browser echoes the CSRF cookie; the signed-out open demo
+  // workspace has no cookie, and the API holds it to a same-origin check.
   if (mutating) {
     const csrf = csrfCookie();
-    if (!csrf) throw new Error("CSRF token is missing. Sign in again and retry.");
-    headers["x-csrf-token"] = csrf;
+    if (csrf) headers["x-csrf-token"] = csrf;
   }
   return headers;
 }

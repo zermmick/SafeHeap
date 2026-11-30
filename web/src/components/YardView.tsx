@@ -12,13 +12,16 @@ import {
   type TotemCommand,
   type Zone,
 } from "../data";
-import type { DemoAction } from "../api";
+import type { BatchSummary, DemoAction } from "../api";
 import CrystalLattice, { nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "./CrystalLattice";
 import DemoPanel from "./DemoPanel";
 import RecoveryPanel from "./RecoveryPanel";
 
 interface Props {
   batch: BatchMeta;
+  batches: BatchSummary[];
+  selectedBatchId: string;
+  onSelectBatch: (id: string) => void;
   zones: Zone[];
   nodes: SphereNode[];
   totem: TotemCommand;
@@ -114,6 +117,9 @@ function timeSince(ms: number | null): string {
 
 export default function YardView({
   batch,
+  batches,
+  selectedBatchId,
+  onSelectBatch,
   zones,
   nodes,
   totem,
@@ -222,7 +228,23 @@ export default function YardView({
           </p>
         </div>
         <div className="head-meta">
-          <span className="batch-chip">{batch.id}</span>
+          {batches.length ? (
+            <label className="batch-picker">
+              <span>Batch</span>
+              <select
+                value={selectedBatchId || batch.id}
+                onChange={(event) => onSelectBatch(event.target.value)}
+              >
+                {batches.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.demo ? "Demo fixture · Pollachi" : `${item.heap} · ${item.id}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span className="batch-chip">{batch.id}</span>
+          )}
           <span className="muted">{collection.detected} reported · {collection.collected} collected · {collection.left} uncollected</span>
         </div>
       </div>

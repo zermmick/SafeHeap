@@ -105,7 +105,7 @@ export default function SampleIngestPage() {
     if (!parsed.body) return;
     setError("");
     try {
-      const data = await fetchBatch("copra");
+      const data = await fetchBatch(parsed.body.batchId, "copra");
       const slot = parsed.body.snapshots[0]?.slotId ?? parsed.body.snapshots[0]?.nodeId ?? "";
       setNode(data.nodes.find((item) => item.id === slot) ?? null);
     } catch (err) {
