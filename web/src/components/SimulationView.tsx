@@ -345,14 +345,6 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
       simZones.push({
         id,
         name: "Plan cell",
-        depth: `${size.layers} layer${size.layers === 1 ? "" : "s"}`,
-        temp,
-        rh,
-        emc: equilibriumMoisture(rh),
-        pads: 2,
-        battery: 3.2,
-        rssi: -60,
-        status: statusFor(mode, coreBand.mc),
         position: [xAt(col), 0.02, zAt(row)],
       });
     }

@@ -1019,6 +1019,9 @@ pub struct CustomerReading {
 #[derive(Clone)]
 struct CustomerContext {
     membership: CustomerMembership,
+    /// False for the signed-out open demo workspace, where there is no session
+    /// to attribute the write to.
+    signed_in: bool,
 }
 
 impl CustomerContext {
@@ -1313,11 +1316,35 @@ impl AppState {
     }
 
     async fn customer_context(&self, headers: &HeaderMap) -> Result<CustomerContext, ApiError> {
-        let identity = self
-            .session_identity(headers)
-            .await?
-            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "authentication required"))?;
         let requested = self.requested_customer_id(headers)?;
+        let Some(identity) = self.session_identity(headers).await? else {
+            // Signed-out visitors register hardware in the open demo workspace:
+            // a hackathon venue should not need an account to put a sphere on
+            // the yard. The flag is the only thing keeping this from being an
+            // open write path, so it stays off outside a demo deployment.
+            if !self.demo_mutations_enabled {
+                return Err(error(StatusCode::UNAUTHORIZED, "authentication required"));
+            }
+            if requested
+                .as_ref()
+                .is_some_and(|customer_id| customer_id != &self.open_tenant)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "customer selection is not permitted for this identity",
+                ));
+            }
+            return Ok(CustomerContext {
+                membership: CustomerMembership {
+                    issuer: "open-workspace".to_string(),
+                    oidc_sub: "signed-out".to_string(),
+                    customer_id: self.open_tenant.clone(),
+                    status: CustomerMembershipStatus::Active,
+                    created_at_ms: heap::now_ms(),
+                },
+                signed_in: false,
+            });
+        };
         let memberships = self.active_customer_memberships(&identity).await?;
         if memberships.is_empty() {
             // Registering hardware is the point of this workspace, so a
@@ -1341,6 +1368,7 @@ impl AppState {
                     status: CustomerMembershipStatus::Active,
                     created_at_ms: heap::now_ms(),
                 },
+                signed_in: true,
             });
         }
         let membership = match requested {
@@ -1361,7 +1389,30 @@ impl AppState {
                 ));
             }
         };
-        Ok(CustomerContext { membership })
+        Ok(CustomerContext {
+            membership,
+            signed_in: true,
+        })
+    }
+
+    /// Authorizes a customer write. A signed-in browser still has to echo the
+    /// CSRF cookie; the signed-out open workspace has no cookie to echo, so it
+    /// is held to a strict same-origin Origin instead, which a cross-site form
+    /// cannot forge.
+    async fn customer_write_context(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<CustomerContext, ApiError> {
+        let context = self.customer_context(headers).await?;
+        let authorized = if context.signed_in {
+            csrf_authorized_with(headers, self.environment, &self.allowed_origins)
+        } else {
+            strict_origin_ok_with(headers, self.environment, &self.allowed_origins)
+        };
+        if !authorized {
+            return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
+        }
+        Ok(context)
     }
 
     fn mongo_auth(&self) -> Result<&MongoStore, ApiError> {
@@ -1809,7 +1860,7 @@ async fn get_batch(
         );
         let collection = heap::collection_summary(&nodes);
         let gateway = runtime.gateway.clone();
-        data::response(mode, wet, nodes, totem, collection, gateway)
+        data::response(mode, nodes, totem, collection, gateway)
     };
     Ok(Json(response))
 }
@@ -1850,8 +1901,8 @@ async fn project_customer_batch(
         .enumerate()
         .map(|(slot, spec)| {
             let sphere = spheres.get(slot);
-            let reading = sphere
-                .and_then(|sphere| by_device.get(sphere.hardware_id.as_str()).copied());
+            let reading =
+                sphere.and_then(|sphere| by_device.get(sphere.hardware_id.as_str()).copied());
             projected_node(spec, sphere, reading)
         })
         .collect();
@@ -1908,7 +1959,7 @@ async fn project_customer_batch(
             hash: "Not generated".to_string(),
             calibration: "Not reported by hardware".to_string(),
         },
-        zones: projected_zones(mode, &nodes),
+        zones: data::zones(),
         nodes,
         totem,
         collection,
@@ -1986,71 +2037,6 @@ fn projected_node(
         collection_source: sphere
             .and_then(|sphere| collection_source_from(sphere.collection_source.as_deref())),
     }
-}
-
-/// A plan cell's live values: the mean of the slots in that cell that have
-/// reported. A cell with no reading keeps zeroed values rather than borrowing
-/// the demo fixture's sample numbers, so nothing fabricated reaches a real
-/// batch. The yard only reads these for cell names and positions.
-fn projected_zones(mode: Mode, nodes: &[SphereNode]) -> Vec<data::Zone> {
-    let mut zones = data::zones(mode, false);
-    for zone in &mut zones {
-        let reported: Vec<&SphereNode> = nodes
-            .iter()
-            .filter(|node| node.zone == zone.id && node.detected)
-            .collect();
-        if reported.is_empty() {
-            zone.temp = 0.0;
-            zone.rh = 0;
-            zone.emc = 0.0;
-            zone.pads = 0;
-            zone.battery = 0.0;
-            zone.rssi = 0;
-            zone.status = data::Status::Green;
-            continue;
-        }
-        let mean = |values: Vec<f64>| -> Option<f64> {
-            (!values.is_empty())
-                .then(|| values.iter().sum::<f64>() / values.len() as f64)
-        };
-        if let Some(temp) = mean(reported.iter().filter_map(|node| node.temperature).collect()) {
-            zone.temp = (temp * 10.0).round() / 10.0;
-        }
-        if let Some(rh) = mean(
-            reported
-                .iter()
-                .filter_map(|node| node.telemetry.as_ref()?.humidity_pct)
-                .collect(),
-        ) {
-            zone.rh = rh.round().clamp(0.0, 100.0) as u32;
-        }
-        let moisture = mean(reported.iter().filter_map(|node| node.moisture).collect());
-        zone.emc = moisture.map_or(0.0, |value| (value * 10.0).round() / 10.0);
-        zone.status = moisture.map_or(data::Status::Green, |value| mode.status(value));
-        zone.pads = reported
-            .iter()
-            .filter_map(|node| node.telemetry.as_ref()?.pads_contact)
-            .map(|pads| pads.iter().filter(|contact| **contact).count() as u8)
-            .max()
-            .unwrap_or(0);
-        if let Some(battery) = mean(
-            reported
-                .iter()
-                .filter_map(|node| node.telemetry.as_ref()?.battery_v)
-                .collect(),
-        ) {
-            zone.battery = (battery * 100.0).round() / 100.0;
-        }
-        if let Some(rssi) = mean(
-            reported
-                .iter()
-                .filter_map(|node| node.telemetry.as_ref()?.rssi_dbm.map(f64::from))
-                .collect(),
-        ) {
-            zone.rssi = rssi.round() as i32;
-        }
-    }
-    zones
 }
 
 async fn projected_gateway(
@@ -3519,10 +3505,7 @@ async fn create_customer_batch(
     headers: HeaderMap,
     Json(body): Json<CreateCustomerBatchRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let context = state.customer_context(&headers).await?;
-    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
-        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
-    }
+    let context = state.customer_write_context(&headers).await?;
     let batch_id = customer_batch_id(&body.batch_id).ok_or_else(|| {
         error(
             StatusCode::BAD_REQUEST,
@@ -3587,6 +3570,44 @@ async fn list_customer_batches(
     })))
 }
 
+/// Public list of the one yard's batches: the open workspace tenant, newest
+/// first, plus the demo fixture so the yard always has something to read.
+/// Another tenant's batches never appear here.
+async fn list_batches(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let mut batches = state
+        .customer_store()
+        .customer_batches(&state.open_tenant)
+        .await?;
+    batches.sort_by(|left, right| right.created_at_ms.cmp(&left.created_at_ms));
+    let mut listed: Vec<Value> = batches
+        .iter()
+        .map(|batch| {
+            json!({
+                "id": batch.id.clone(),
+                "customer": batch.customer.clone(),
+                "heap": batch.heap.clone(),
+                "yard": batch.yard.clone(),
+                "cropMode": batch.crop_mode.as_str(),
+                "plannedSpheres": batch.planned_spheres,
+                "createdAtMs": batch.created_at_ms,
+                "demo": false,
+            })
+        })
+        .collect();
+    let demo = data::batch(Mode::Copra);
+    listed.push(json!({
+        "id": BATCH_ID,
+        "customer": "Demo fixture",
+        "heap": "Pollachi heap",
+        "yard": demo.yard,
+        "cropMode": Mode::Copra.as_str(),
+        "plannedSpheres": demo.nodes,
+        "createdAtMs": 0,
+        "demo": true,
+    }));
+    Ok(Json(json!({ "batches": listed })))
+}
+
 async fn get_customer_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3617,10 +3638,7 @@ async fn register_customer_sphere(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<RegisterCustomerSphereRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let context = state.customer_context(&headers).await?;
-    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
-        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
-    }
+    let context = state.customer_write_context(&headers).await?;
     let hardware_id = customer_id(&body.hardware_id, 128).ok_or_else(|| {
         error(
             StatusCode::BAD_REQUEST,
@@ -3684,10 +3702,7 @@ async fn remove_customer_sphere(
     headers: HeaderMap,
     AxumPath((id, hardware_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let context = state.customer_context(&headers).await?;
-    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
-        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
-    }
+    let context = state.customer_write_context(&headers).await?;
     let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
         error(
             StatusCode::BAD_REQUEST,
@@ -3729,10 +3744,7 @@ async fn collect_customer_sphere(
     AxumPath((id, hardware_id)): AxumPath<(String, String)>,
     Json(body): Json<CollectCustomerSphereRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let context = state.customer_context(&headers).await?;
-    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
-        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
-    }
+    let context = state.customer_write_context(&headers).await?;
     let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
         error(
             StatusCode::BAD_REQUEST,
@@ -3773,10 +3785,7 @@ async fn deploy_customer_sphere(
     headers: HeaderMap,
     AxumPath((id, hardware_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let context = state.customer_context(&headers).await?;
-    if !csrf_authorized_with(&headers, state.environment, &state.allowed_origins) {
-        return Err(error(StatusCode::FORBIDDEN, "CSRF check failed"));
-    }
+    let context = state.customer_write_context(&headers).await?;
     let hardware_id = customer_id(&hardware_id, 128).ok_or_else(|| {
         error(
             StatusCode::BAD_REQUEST,
@@ -6155,7 +6164,10 @@ mod tests {
         assert_eq!(body["batch"]["id"], "HEAP-1");
         assert_eq!(body["mode"], "copra");
         assert_eq!(body["risk"], 61);
-        assert_eq!(body["nodes"].as_array().unwrap().len(), heap::layout().len());
+        assert_eq!(
+            body["nodes"].as_array().unwrap().len(),
+            heap::layout().len()
+        );
 
         let seated = &body["nodes"][0];
         assert_eq!(seated["id"], "A1-1");
@@ -6169,11 +6181,13 @@ mod tests {
         assert_eq!(body["counts"]["assigned"], 1);
         assert_eq!(body["counts"]["reporting"], 1);
         assert_eq!(body["collection"]["detected"], 1);
-        // Only the reported plan cell carries values; an unread cell must not
-        // inherit the demo fixture's sample numbers.
+        // Plan cells are geometry only. With no aggregate, a cell holding no
+        // reporting sphere cannot read as measured, let alone healthy.
+        assert_eq!(body["zones"].as_array().unwrap().len(), 9);
         assert_eq!(body["zones"][0]["id"], "A1");
-        assert_eq!(body["zones"][0]["emc"], 13.4);
-        assert_eq!(body["zones"][1]["emc"], 0.0);
+        assert_eq!(body["zones"][0]["name"], "North apron");
+        assert!(body["zones"][0].get("status").is_none());
+        assert!(body["zones"][0].get("emc").is_none());
     }
 
     #[tokio::test]
@@ -6188,6 +6202,143 @@ mod tests {
         assert_eq!(
             route_status(&app, Method::GET, "/api/batches/DOES-NOT-EXIST").await,
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            response_json(public_get(&app, "/api/batches").await).await["batches"],
+            json!([{
+                "id": BATCH_ID,
+                "customer": "Demo fixture",
+                "heap": "Pollachi heap",
+                "yard": "Pollachi · Yard 03",
+                "cropMode": "copra",
+                "plannedSpheres": 27,
+                "createdAtMs": 0,
+                "demo": true,
+            }]),
+            "a foreign tenant's batches never appear in the public list"
+        );
+    }
+
+    fn same_origin_headers(origin: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        headers.insert(header::HOST, HeaderValue::from_static("app.example.test"));
+        headers
+    }
+
+    fn open_batch_body() -> Value {
+        json!({
+            "batchId": "OPEN-BATCH",
+            "customer": "Venue",
+            "heap": "Pilot heap",
+            "yard": "Pollachi · Yard 03",
+            "cropMode": "copra",
+            "plannedSpheres": 3
+        })
+    }
+
+    #[tokio::test]
+    async fn signed_out_visitors_register_in_the_open_workspace() {
+        let mut state = test_state(true, None, None);
+        state.allowed_origins = vec!["https://app.example.test".to_string()];
+        let app = Router::new().nest("/api", api_router(state));
+        let headers = same_origin_headers("https://app.example.test");
+
+        let created = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches",
+            headers.clone(),
+            open_batch_body(),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let registered = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/batches/OPEN-BATCH/spheres",
+            headers,
+            json!({ "hardwareId": "SPH-OPEN" }),
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::CREATED);
+
+        let list = response_json(public_get(&app, "/api/batches").await).await;
+        let ids: Vec<&str> = list["batches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|batch| batch["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["OPEN-BATCH", BATCH_ID], "newest first, demo last");
+        assert_eq!(list["batches"][0]["demo"], false);
+        assert_eq!(list["batches"][1]["demo"], true);
+
+        let body = response_json(public_get(&app, "/api/batches/OPEN-BATCH").await).await;
+        assert_eq!(body["batch"]["id"], "OPEN-BATCH");
+        assert_eq!(body["nodes"][0]["deviceId"], "SPH-OPEN");
+        assert_eq!(body["nodes"][0]["detected"], false);
+        assert_eq!(body["counts"]["assigned"], 1);
+    }
+
+    #[tokio::test]
+    async fn signed_out_writes_stay_in_the_open_workspace() {
+        let mut state = test_state(true, None, None);
+        state.allowed_origins = vec!["https://app.example.test".to_string()];
+        let app = Router::new().nest("/api", api_router(state));
+
+        // No Origin header: a browser always sends one on a write.
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                HeaderMap::new(),
+                open_batch_body(),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Another origin is not this app, even though no cookie is involved.
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/customer/batches",
+                same_origin_headers("https://evil.example"),
+                open_batch_body(),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Naming another tenant is refused even in the open workspace.
+        let mut other_tenant = same_origin_headers("https://app.example.test");
+        other_tenant.insert(
+            "x-safeheap-customer-id",
+            HeaderValue::from_static("customer-b"),
+        );
+        assert_eq!(
+            auth_request(&app, Method::GET, "/api/customer/batches", other_tenant)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Without the demo flag the same write is unauthenticated.
+        let closed = Router::new().nest("/api", api_router(test_state(false, None, None)));
+        assert_eq!(
+            customer_json_request(
+                &closed,
+                Method::POST,
+                "/api/customer/batches",
+                same_origin_headers("https://app.example.test"),
+                open_batch_body(),
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
         );
     }
 
@@ -6929,6 +7080,7 @@ fn api_router(state: AppState) -> Router {
             "/admin/tenant-migration-report",
             get(tenant_migration_report),
         )
+        .route("/batches", get(list_batches))
         .route("/batches/{id}", get(get_batch))
         .route("/ingest", post(ingest))
         .route("/gateway/heartbeat", post(gateway_heartbeat))

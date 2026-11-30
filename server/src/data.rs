@@ -116,14 +116,6 @@ pub struct Batch {
 pub struct Zone {
     pub id: &'static str,
     pub name: &'static str,
-    pub depth: &'static str,
-    pub temp: f64,
-    pub rh: u32,
-    pub emc: f64,
-    pub pads: u8,
-    pub battery: f64,
-    pub rssi: i32,
-    pub status: Status,
     pub position: [f64; 3],
 }
 
@@ -382,67 +374,21 @@ const META: [(&str, &str); 9] = [
     ("C3", "South-east"),
 ];
 
-const COPRA: [(f64, u32, f64); 9] = [
-    (33.2, 72, 9.4),
-    (34.0, 76, 10.1),
-    (33.6, 74, 9.8),
-    (35.1, 81, 10.2),
-    (34.8, 79, 10.2),
-    (33.9, 75, 9.6),
-    (32.8, 70, 8.9),
-    (34.1, 78, 10.0),
-    (33.0, 71, 9.1),
-];
-
-const PEAT: [(f64, u32, f64); 9] = [
-    (31.4, 64, 16.1),
-    (32.0, 68, 16.8),
-    (31.6, 66, 16.4),
-    (32.4, 71, 17.8),
-    (31.9, 69, 16.9),
-    (31.2, 63, 15.8),
-    (30.8, 61, 15.4),
-    (31.7, 67, 16.6),
-    (30.9, 62, 15.6),
-];
-
 /// Plan-cell pitch in the 3D scene, matching the lattice columns and rows.
 const ZONE_PITCH: f64 = 1.5;
 
-pub fn zones(mode: Mode, wet: bool) -> Vec<Zone> {
-    let rows = match mode {
-        Mode::Copra => COPRA,
-        Mode::Peat => PEAT,
-    };
-
+/// The nine plan cells: an id, a name and where its floor label is drawn.
+/// Readings live on the spheres, so a cell carries no aggregated values — a
+/// cell with no reporting sphere must not look measured or healthy.
+pub fn zones() -> Vec<Zone> {
     META.iter()
         .enumerate()
         .map(|(i, (id, name))| {
-            let (mut temp, mut rh, mut emc) = rows[i];
-            if wet && *id == "C2" {
-                temp = if mode == Mode::Copra { 34.9 } else { 32.8 };
-                rh = if mode == Mode::Copra { 93 } else { 89 };
-                emc = if mode == Mode::Copra { 16.8 } else { 22.4 };
-            }
             let x = (i % 3) as f64 - 1.0;
             let z = (i / 3) as f64 - 1.0;
             Zone {
                 id,
                 name,
-                depth: "Plan cell · 3 layers",
-                temp,
-                rh,
-                emc,
-                pads: if wet && *id == "C2" {
-                    4
-                } else if *id == "B1" {
-                    3
-                } else {
-                    2
-                },
-                battery: 3.12 + ((i * 7) % 9) as f64 / 100.0,
-                rssi: -58 - ((i * 5) % 22) as i32,
-                status: mode.status(emc),
                 position: [x * ZONE_PITCH, 1.35, z * ZONE_PITCH],
             }
         })
@@ -470,13 +416,12 @@ pub fn curve(mode: Mode) -> Vec<Point> {
 
 pub fn response(
     mode: Mode,
-    wet: bool,
     nodes: Vec<SphereNode>,
     totem: TotemCommand,
     collection: CollectionSummary,
     gateway: GatewayState,
 ) -> BatchResponse {
-    let zones = zones(mode, wet);
+    let zones = zones();
     let counts = BatchCounts {
         planned: nodes.len(),
         assigned: None,
@@ -516,20 +461,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wet_pocket_only_turns_c2_red() {
-        let dry = zones(Mode::Copra, false);
-        let wet = zones(Mode::Copra, true);
-        assert!(!dry.iter().any(|z| matches!(z.status, Status::Red)));
-        assert_eq!(
-            wet.iter()
-                .filter(|z| matches!(z.status, Status::Red))
-                .count(),
-            1
-        );
-        assert!(matches!(
-            wet.iter().find(|z| z.id == "C2").unwrap().status,
-            Status::Red
-        ));
+    fn plan_cells_are_geometry_only() {
+        let zones = zones();
+        assert_eq!(zones.len(), 9);
+        assert_eq!(zones[0].id, "A1");
+        assert_eq!(zones[4].id, "B2");
+        assert_eq!(zones[8].id, "C3");
     }
 
     #[test]
@@ -538,12 +475,6 @@ mod tests {
         assert!(copra.first().unwrap().mc > 45.0);
         assert!(copra.last().unwrap().mc < 8.5);
         assert_eq!(copra.len(), 96);
-    }
-
-    #[test]
-    fn peat_uses_the_export_band() {
-        let peat = zones(Mode::Peat, false);
-        assert!(peat.iter().all(|z| z.emc >= 15.0 && z.emc <= 18.0));
     }
 
     #[test]

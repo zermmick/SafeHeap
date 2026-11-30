@@ -3,10 +3,12 @@ import {
   collectNode,
   fetchBatch,
   health,
+  listBatches,
   pingNode,
   rakeNode,
   runDemo,
   type BatchResponse,
+  type BatchSummary,
   type DemoAction,
 } from "./api";
 import type { CollectionSource, Mode } from "./data";
@@ -46,6 +48,9 @@ export default function App() {
   const [selected, setSelected] = useState("");
   const [certOpen, setCertOpen] = useState(false);
   const [data, setData] = useState<BatchResponse | null>(null);
+  const [batches, setBatches] = useState<BatchSummary[]>([]);
+  const [batchId, setBatchId] = useState("");
+  const knownBatchIds = useRef<Set<string>>(new Set());
   const [storage, setStorage] = useState<"mongodb" | "local-json" | "unavailable" | "unknown">("unknown");
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [error, setError] = useState("");
@@ -56,6 +61,22 @@ export default function App() {
   const [demoBusy, setDemoBusy] = useState(false);
   const [collectBusy, setCollectBusy] = useState(false);
   const [ping, setPing] = useState<PingFlash | null>(null);
+
+  /**
+   * One yard, one selected batch. A batch created in the Hardware tab takes
+   * over as soon as this list sees it, but a batch the visitor picked by hand
+   * is never replaced.
+   */
+  function adoptBatches(list: BatchSummary[]) {
+    const added = list.find((batch) => !batch.demo && !knownBatchIds.current.has(batch.id));
+    list.forEach((batch) => knownBatchIds.current.add(batch.id));
+    setBatches(list);
+    setBatchId((current) => {
+      if (!current || !list.some((batch) => batch.id === current)) return list[0]?.id ?? "";
+      const selected = list.find((batch) => batch.id === current);
+      return added && selected?.demo ? added.id : current;
+    });
+  }
 
   // Follow a hash typed into an already-open tab (a fresh load reads it in
   // initialTab, but same-page hash changes never remount React).
@@ -83,16 +104,27 @@ export default function App() {
     if (wakeStartedAt.current === null) setLoadState("loading");
     setError("");
 
-    Promise.all([fetchBatch(mode, controller.signal), health(controller.signal)])
-      .then(([next, status]) => {
-        wakeStartedAt.current = null;
-        setWakeSeconds(0);
-        setData(next);
-        setStorage(status.storage);
-        setUpdatedAt(Date.now());
-        setLoadState("ready");
-      })
-      .catch((err: unknown) => {
+    (async () => {
+      if (!batchId) {
+        const list = await listBatches(controller.signal);
+        if (!list.batches.length) throw new Error("The API returned no batches");
+        adoptBatches(list.batches);
+        // The selected id re-runs this effect with a batch to read.
+        return;
+      }
+      const [next, status] = await Promise.all([
+        fetchBatch(batchId, mode, controller.signal),
+        health(controller.signal),
+      ]);
+      wakeStartedAt.current = null;
+      setWakeSeconds(0);
+      setData(next);
+      setStorage(status.storage);
+      setUpdatedAt(Date.now());
+      setLoadState("ready");
+      // The crop mode belongs to the batch, so the header follows the record.
+      if (next.mode !== mode) setMode(next.mode);
+    })().catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Could not reach the API");
         // A hosted free API answers its first request after waking, which looks
@@ -110,7 +142,7 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [mode, attempt]);
+  }, [mode, attempt, batchId]);
 
   // Retry on its own while the API is presumed to be waking from sleep.
   useEffect(() => {
@@ -131,8 +163,9 @@ export default function App() {
 
   // The Rust watchdog can clear a stale raked flag on its own, so poll the heap.
   useEffect(() => {
+    if (!batchId) return;
     const timer = window.setInterval(() => {
-      fetchBatch(mode)
+      fetchBatch(batchId, mode)
         .then((next) => {
           setData(next);
           setUpdatedAt(Date.now());
@@ -142,7 +175,19 @@ export default function App() {
         });
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [mode]);
+  }, [batchId, mode]);
+
+  // Returning from the Hardware tab should show a batch created there.
+  useEffect(() => {
+    if (tab !== "yard") return;
+    const controller = new AbortController();
+    listBatches(controller.signal)
+      .then((list) => adoptBatches(list.batches))
+      .catch(() => {
+        // The polling tick retries; the load panel already reports a dead API.
+      });
+    return () => controller.abort();
+  }, [tab]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -229,6 +274,9 @@ export default function App() {
     }
   }
 
+  const selectedBatch = batches.find((batch) => batch.id === batchId);
+  const modeLocked = Boolean(selectedBatch && !selectedBatch.demo);
+
   const statusLabel =
     loadState === "ready"
       ? storage === "mongodb"
@@ -296,10 +344,20 @@ export default function App() {
               {statusLabel}
             </span>
             <div className="mode-switch" role="group" aria-label="Crop mode">
-              <button className={mode === "copra" ? "active" : ""} onClick={() => setMode("copra")}>
+              <button
+                className={mode === "copra" ? "active" : ""}
+                onClick={() => setMode("copra")}
+                disabled={modeLocked}
+                title={modeLocked ? "Crop mode comes from this batch record" : undefined}
+              >
                 Copra
               </button>
-              <button className={mode === "peat" ? "active" : ""} onClick={() => setMode("peat")}>
+              <button
+                className={mode === "peat" ? "active" : ""}
+                onClick={() => setMode("peat")}
+                disabled={modeLocked}
+                title={modeLocked ? "Crop mode comes from this batch record" : undefined}
+              >
                 Coco peat
               </button>
             </div>
@@ -379,6 +437,9 @@ export default function App() {
             {tab === "yard" && (
               <YardView
                 batch={data.batch}
+                batches={batches}
+                selectedBatchId={batchId}
+                onSelectBatch={setBatchId}
                 zones={data.zones}
                 nodes={data.nodes}
                 totem={data.totem}

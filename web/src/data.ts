@@ -8,17 +8,10 @@ export type NodeLayer = "SURFACE" | "MID" | "BOTTOM";
 export type TotemColor = "GREEN" | "ORANGE" | "RED";
 export type CollectionSource = "QR" | "NFC" | "GATEWAY" | "DEMO" | "MANUAL";
 
+/** A plan cell: geometry and a name. Readings live on the spheres. */
 export interface Zone {
   id: string;
   name: string;
-  depth: string;
-  temp: number;
-  rh: number;
-  emc: number;
-  pads: number;
-  battery: number;
-  rssi: number;
-  status: Status;
   position: [number, number, number];
 }
 
