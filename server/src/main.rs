@@ -407,6 +407,23 @@ struct MemoryReading {
     received_at_ms: i64,
 }
 
+impl MemoryReading {
+    fn history_row(&self) -> data::HistoryReading {
+        data::HistoryReading {
+            node_id: self.node_id.clone(),
+            // Customer readings are stored under the hardware ID, so the
+            // series key is already the device the hub reports.
+            device_id: Some(self.node_id.clone()),
+            seq: self.seq,
+            received_at_ms: self.received_at_ms,
+            captured_at_ms: self.telemetry.captured_at_epoch_ms,
+            moisture_wet_basis_pct: self.telemetry.moisture_wet_basis_pct,
+            temperature_c: self.telemetry.temperature_c,
+            risk_level: self.telemetry.risk_level.map(heap::risk_level_label),
+        }
+    }
+}
+
 #[derive(Default)]
 struct MemoryCustomerData {
     batches: HashMap<String, CustomerBatchRecord>,
@@ -694,6 +711,33 @@ impl CustomerStore {
                     .collect::<Vec<_>>();
                 readings.sort_by(|a, b| a.node_id.cmp(&b.node_id));
                 Ok(readings)
+            }
+        }
+    }
+
+    /// Stored readings for one customer batch, capped at `limit` rows before
+    /// grouping so a long-running batch cannot flood the response.
+    async fn customer_reading_history(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        limit: usize,
+    ) -> Result<Vec<data::HistoryReading>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_reading_history_for_tenant(tenant_id, batch_id, limit)
+                .await
+                .map_err(|_| Self::mongo_error("reading history")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .readings
+                    .values()
+                    .filter(|reading| {
+                        &reading.tenant_id == tenant_id && reading.batch_id == batch_id
+                    })
+                    .map(MemoryReading::history_row)
+                    .collect())
             }
         }
     }
@@ -1863,6 +1907,71 @@ async fn get_batch(
         data::response(mode, nodes, totem, collection, gateway)
     };
     Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+struct ReadingsQuery {
+    /// Points kept per sphere. Bounded so a caller cannot ask for everything.
+    limit: Option<usize>,
+}
+
+/// Stored readings for one batch, grouped per sphere. The yard draws a
+/// selected sphere's trend from this and the exporter writes the same rows as
+/// CSV, so both read one server-side source rather than a client-side guess.
+async fn get_batch_readings(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ReadingsQuery>,
+) -> Result<Json<data::ReadingHistory>, ApiError> {
+    let per_node = query.limit.unwrap_or(40).clamp(1, 200);
+    // Cap the raw window before grouping: 4,000 newest rows is well past a
+    // useful chart and keeps the query bounded on a busy hub.
+    let rows: Vec<data::HistoryReading> = if id == BATCH_ID {
+        match &state.mongo {
+            Some(database) => database
+                .demo_reading_history(&id, 4_000)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "MongoDB reading history failed");
+                    error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "could not read sensor history",
+                    )
+                })?,
+            None => {
+                let runtime = state.heap()?;
+                runtime
+                    .readings
+                    .iter()
+                    .map(|(slot, reading)| data::HistoryReading {
+                        node_id: slot.clone(),
+                        device_id: reading.device_id.clone(),
+                        seq: reading.seq,
+                        received_at_ms: reading.at_ms,
+                        captured_at_ms: reading.captured_at_ms,
+                        moisture_wet_basis_pct: reading.moisture,
+                        temperature_c: reading.temperature,
+                        risk_level: reading.risk_level.map(heap::risk_level_label),
+                    })
+                    .collect()
+            }
+        }
+    } else {
+        let store = state.customer_store();
+        store
+            .customer_batch_any(&id)
+            .await?
+            .filter(|batch| batch.tenant_id.as_ref() == Some(&state.open_tenant))
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "batch not found"))?;
+        store
+            .customer_reading_history(&state.open_tenant, &id, 4_000)
+            .await?
+    };
+
+    Ok(Json(data::ReadingHistory {
+        batch_id: id,
+        series: data::reading_history(rows, per_node),
+    }))
 }
 
 /// Project one customer batch into the yard's single response type.
@@ -6975,6 +7084,94 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
+
+    #[tokio::test]
+    async fn batch_history_returns_stored_readings_for_the_open_workspace() {
+        let state = test_state(false, None, None);
+        let open = TenantId::parse("customer-a").unwrap();
+        let store = state.customer_store();
+        store
+            .create_customer_batch(&open, &stored_customer_batch("HIST-1", Some("customer-a")))
+            .await
+            .unwrap();
+        for (seq, moisture) in [(1u64, 10.0), (2, 11.5), (3, 12.5)] {
+            let telemetry: SensorTelemetry = serde_json::from_value(json!({
+                "moistureWetBasisPct": moisture,
+                "temperatureC": 33.0,
+                "riskLevel": "NORMAL"
+            }))
+            .unwrap();
+            store
+                .store_customer_reading(
+                    &open,
+                    "HIST-1",
+                    "SPH-1",
+                    "SPH-1",
+                    Some("boot-1"),
+                    seq,
+                    telemetry,
+                    1_000 + seq as i64,
+                )
+                .await
+                .unwrap();
+        }
+        let other = TenantId::parse("customer-b").unwrap();
+        store
+            .create_customer_batch(&other, &stored_customer_batch("HIST-2", Some("customer-b")))
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let response = public_get(&app, "/api/batches/HIST-1/readings?limit=2").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["batchId"], "HIST-1");
+        let series = body["series"].as_array().expect("series array");
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0]["nodeId"], "SPH-1");
+        assert_eq!(series[0]["hardwareId"], "SPH-1");
+        let points = series[0]["points"].as_array().expect("points array");
+        assert_eq!(points.len(), 2, "the per-node cap keeps the newest rows");
+        assert_eq!(points[1]["moistureWetBasisPct"], json!(12.5));
+        assert_eq!(points[1]["riskLevel"], "NORMAL");
+
+        let response = public_get(&app, "/api/batches/HIST-2/readings").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "another tenant's history is indistinguishable from a missing batch"
+        );
+        let response = public_get(&app, "/api/batches/UNKNOWN/readings").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn demo_batch_history_reads_the_runtime_reading() {
+        let state = test_state(false, None, None);
+        {
+            let mut runtime = state.heap().unwrap();
+            assert!(record_reading_with(
+                &mut runtime,
+                "A1-1",
+                4,
+                SensorTelemetry {
+                    moisture_wet_basis_pct: Some(13.2),
+                    ..SensorTelemetry::default()
+                },
+                1_700_000_000_000,
+            ));
+        }
+        let app = Router::new().nest("/api", api_router(state));
+
+        let response = public_get(&app, &format!("/api/batches/{BATCH_ID}/readings")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["batchId"], BATCH_ID);
+        let series = body["series"].as_array().expect("series array");
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0]["nodeId"], "A1-1");
+        assert_eq!(series[0]["points"][0]["moistureWetBasisPct"], json!(13.2));
+    }
 }
 
 async fn close_batch(
@@ -7082,6 +7279,7 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/batches", get(list_batches))
         .route("/batches/{id}", get(get_batch))
+        .route("/batches/{id}/readings", get(get_batch_readings))
         .route("/ingest", post(ingest))
         .route("/gateway/heartbeat", post(gateway_heartbeat))
         .route("/customer/gateways", get(list_customer_gateways))

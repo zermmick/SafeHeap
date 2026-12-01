@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -155,6 +156,107 @@ pub struct BatchResponse {
     pub curve: Vec<Point>,
     pub risk: Option<u32>,
     pub mode: &'static str,
+}
+
+/// One stored sensor report, as the history endpoint returns it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingPoint {
+    pub at_ms: i64,
+    pub captured_at_ms: Option<i64>,
+    pub moisture_wet_basis_pct: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub risk_level: Option<String>,
+}
+
+/// Every retained report for one sphere, oldest first.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingSeries {
+    pub node_id: String,
+    pub hardware_id: Option<String>,
+    pub points: Vec<ReadingPoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingHistory {
+    pub batch_id: String,
+    pub series: Vec<ReadingSeries>,
+}
+
+/// A stored reading before it is grouped into per-sphere series. Storage rows
+/// are not ordered by contract, so the grouping sorts them itself.
+#[derive(Clone, Debug)]
+pub struct HistoryReading {
+    pub node_id: String,
+    pub device_id: Option<String>,
+    pub seq: u64,
+    pub received_at_ms: i64,
+    pub captured_at_ms: Option<i64>,
+    pub moisture_wet_basis_pct: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub risk_level: Option<String>,
+}
+
+/// Group stored readings by sphere, oldest first, keeping only the newest
+/// `per_node` points. Series and points are ordered so the browser can draw a
+/// line without re-sorting, and so two reads of the same data look the same.
+pub fn reading_history(rows: Vec<HistoryReading>, per_node: usize) -> Vec<ReadingSeries> {
+    let keep = per_node.max(1);
+    let mut rows = rows;
+    rows.sort_by(|left, right| {
+        (left.received_at_ms, left.seq, left.node_id.as_str()).cmp(&(
+            right.received_at_ms,
+            right.seq,
+            right.node_id.as_str(),
+        ))
+    });
+
+    let mut by_node: BTreeMap<String, ReadingSeries> = BTreeMap::new();
+    for row in rows {
+        // A placeholder row (no sequence and no values) is not a report. Old
+        // snapshots carry one per slot and must not become chart points or CSV
+        // rows for a yard that has never heard from its hardware.
+        if row.seq == 0
+            && row.moisture_wet_basis_pct.is_none()
+            && row.temperature_c.is_none()
+            && row.risk_level.is_none()
+        {
+            continue;
+        }
+        let hardware_id = row
+            .device_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| Some(row.node_id.clone()));
+        let entry = by_node
+            .entry(row.node_id.clone())
+            .or_insert_with(|| ReadingSeries {
+                node_id: row.node_id.clone(),
+                hardware_id: hardware_id.clone(),
+                points: Vec::new(),
+            });
+        if entry.hardware_id.is_none() {
+            entry.hardware_id = hardware_id;
+        }
+        entry.points.push(ReadingPoint {
+            at_ms: row.received_at_ms,
+            captured_at_ms: row.captured_at_ms,
+            moisture_wet_basis_pct: row.moisture_wet_basis_pct,
+            temperature_c: row.temperature_c,
+            risk_level: row.risk_level,
+        });
+    }
+
+    by_node
+        .into_values()
+        .map(|mut series| {
+            let excess = series.points.len().saturating_sub(keep);
+            series.points.drain(..excess);
+            series
+        })
+        .collect()
 }
 
 const TENANT_ID_MAX_LEN: usize = 64;
@@ -475,6 +577,56 @@ mod tests {
         assert!(copra.first().unwrap().mc > 45.0);
         assert!(copra.last().unwrap().mc < 8.5);
         assert_eq!(copra.len(), 96);
+    }
+
+    #[test]
+    fn reading_history_keeps_the_newest_points_per_sphere_in_order() {
+        let row = |node: &str, seq: u64, at: i64, moisture: f64| HistoryReading {
+            node_id: node.to_string(),
+            device_id: Some(format!("HW-{node}")),
+            seq,
+            received_at_ms: at,
+            captured_at_ms: None,
+            moisture_wet_basis_pct: Some(moisture),
+            temperature_c: None,
+            risk_level: None,
+        };
+        let series = reading_history(
+            vec![
+                row("B", 3, 300, 9.0),
+                row("A", 1, 100, 11.0),
+                row("A", 3, 300, 13.0),
+                row("A", 2, 200, 12.0),
+            ],
+            2,
+        );
+
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].node_id, "A");
+        assert_eq!(series[0].hardware_id.as_deref(), Some("HW-A"));
+        assert_eq!(series[0].points.len(), 2);
+        assert_eq!(series[0].points[0].at_ms, 200);
+        assert_eq!(series[0].points[1].at_ms, 300);
+        assert_eq!(series[0].points[1].moisture_wet_basis_pct, Some(13.0));
+        assert_eq!(series[1].node_id, "B");
+    }
+
+    #[test]
+    fn reading_history_skips_placeholder_rows() {
+        let series = reading_history(
+            vec![HistoryReading {
+                node_id: "A1-1".to_string(),
+                device_id: None,
+                seq: 0,
+                received_at_ms: 1,
+                captured_at_ms: None,
+                moisture_wet_basis_pct: None,
+                temperature_c: None,
+                risk_level: None,
+            }],
+            40,
+        );
+        assert!(series.is_empty());
     }
 
     #[test]

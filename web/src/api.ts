@@ -10,6 +10,7 @@ import type {
   MeshGeometry,
   Mode,
   Point,
+  ReadingHistory,
   RiskLevel,
   SphereNode,
   TotemCommand,
@@ -253,6 +254,19 @@ export async function fetchBatch(
   const query = new URLSearchParams({ mode });
   const response = await fetch(apiUrl(`/api/batches/${encodeURIComponent(id)}?${query}`), { signal });
   return parse<BatchResponse>(response);
+}
+
+export async function fetchReadingHistory(
+  id: string,
+  limit = 40,
+  signal?: AbortSignal,
+): Promise<ReadingHistory> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  const response = await fetch(
+    apiUrl(`/api/batches/${encodeURIComponent(id)}/readings?${query}`),
+    { signal },
+  );
+  return parse<ReadingHistory>(response);
 }
 
 export async function rakeNode(id: string, mode: Mode): Promise<RakeResult> {

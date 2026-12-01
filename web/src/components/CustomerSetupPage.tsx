@@ -175,9 +175,9 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
     };
   }, [selectedId, workspaceReady, tenantId]);
 
-  // Keep the sphere table live while the workspace is open: registered hardware
-  // reports on its own schedule, so the counts and readings must move without a
-  // manual refresh.
+  // Keep the sphere table and the hub card live while the workspace is open:
+  // registered hardware reports on its own schedule, so the counts, readings
+  // and heartbeat age must move without a manual refresh.
   useEffect(() => {
     if (!embedded || !workspaceReady || !selectedId) return;
     const timer = window.setInterval(() => {
@@ -185,6 +185,14 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
         .then((next) => setDetail(next))
         .catch(() => {
           // The next tick retries; manual refresh still reports the error.
+        });
+      listCustomerGateways(tenantId)
+        .then((list) => {
+          setGateways(list.gateways);
+          setOnlineWindowSeconds(list.onlineWindowSeconds);
+        })
+        .catch(() => {
+          // The next tick retries; the hub card keeps its last known state.
         });
     }, 5000);
     return () => window.clearInterval(timer);
