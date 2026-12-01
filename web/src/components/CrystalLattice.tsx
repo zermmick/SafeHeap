@@ -8,16 +8,16 @@ export type Layer = "all" | "surface" | "mid" | "bottom";
 export type NodeState = "unknown" | "stable" | "risk" | "critical" | "drying";
 
 const SOLID = {
-  green: "#22C55E",
-  yellow: "#EAB308",
-  orange: "#F97316",
-  red: "#EF4444",
-  unknown: "#98A2A0",
+  green: "#2b6a4f",
+  yellow: "#6e560b",
+  orange: "#8e5b0b",
+  red: "#96291f",
+  unknown: "#6c726b",
 };
 
 /** Overview framing used when nothing is selected. */
-const OVERVIEW_POSITION = new THREE.Vector3(8.2, 7.4, 9.6);
-const OVERVIEW_TARGET = new THREE.Vector3(0, 1.9, 0);
+const OVERVIEW_POSITION = new THREE.Vector3(6.9, 5.1, 8.0);
+const OVERVIEW_TARGET = new THREE.Vector3(0.35, 1.45, 0);
 /** How close the camera parks to an inspected sphere, in scene units. */
 const FOCUS_DISTANCE = 4.3;
 
@@ -218,21 +218,13 @@ function LatticeNode({
       </mesh>
 
       {node.host && (
-        <>
-          <mesh rotation-x={-Math.PI / 2} position={[0, 0.035 - node.position[1], 0]} raycast={() => {}}>
-            <ringGeometry args={[0.74, 0.86, 48]} />
-            <meshBasicMaterial color="#1F4D3A" transparent opacity={0.55} depthWrite={false} side={THREE.DoubleSide} />
-          </mesh>
-          <Html position={[0, -0.72, 0]} center zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
-            <div className="node-label host">
-              <b>HOST · {node.id}</b>
-              <span>anchor · 0 cm</span>
-            </div>
-          </Html>
-        </>
+        <mesh rotation-x={-Math.PI / 2} position={[0, 0.035 - node.position[1], 0]} raycast={() => {}}>
+          <ringGeometry args={[0.74, 0.86, 48]} />
+          <meshBasicMaterial color="#1F4D3A" transparent opacity={0.55} depthWrite={false} side={THREE.DoubleSide} />
+        </mesh>
       )}
 
-      {!selected && alerting && (
+      {!selected && state === "critical" && (
         <Html position={[0, 0.86, 0]} center distanceFactor={11} zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
           <div className={`node-label ${state}`}>
             <b>{node.id}</b>
@@ -442,7 +434,7 @@ function YardTotem({ command }: { command: TotemCommand }) {
   });
 
   return (
-    <group position={[3.4, 0, 2.9]}>
+    <group position={[-3.5, 0, 3.1]}>
       <mesh position={[0, 0.2, 0]} castShadow>
         <boxGeometry args={[0.94, 0.4, 0.94]} />
         <meshStandardMaterial color="#17241d" roughness={0.65} />
@@ -459,12 +451,6 @@ function YardTotem({ command }: { command: TotemCommand }) {
         <sphereGeometry args={[0.46, 18, 18]} />
         <meshBasicMaterial ref={glow} color={color} transparent opacity={0.14} depthWrite={false} />
       </mesh>
-      <Html position={[1.05, 2.1, 0]} center distanceFactor={11} style={{ pointerEvents: "none" }}>
-        <div className="node-label gateway">
-          <b>Yard totem</b>
-          <span>{command.color}{command.alertActive ? " · alert" : " · clear"}</span>
-        </div>
-      </Html>
     </group>
   );
 }
@@ -527,7 +513,7 @@ export default function CrystalLattice({
     <Canvas
       shadows={{ type: THREE.PCFShadowMap }}
       dpr={[1, 1.65]}
-      camera={{ position: [8.2, 7.4, 9.6], fov: 40, near: 0.1, far: 80 }}
+      camera={{ position: [6.9, 5.1, 8.0], fov: 42, near: 0.1, far: 80 }}
       gl={{ antialias: true }}
     >
       <color attach="background" args={["#eee5d3"]} />

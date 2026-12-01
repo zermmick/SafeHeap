@@ -74,10 +74,10 @@ const STATUS_WORD: Record<Status, string> = {
 };
 
 const LEGEND: Array<{ state: string; label: string; color: string }> = [
-  { state: "stable", label: "Within band", color: "#22C55E" },
-  { state: "risk", label: "Watch", color: "#F97316" },
-  { state: "drying", label: "Turned · drying", color: "#EAB308" },
-  { state: "critical", label: "Critical", color: "#EF4444" },
+  { state: "stable", label: "Within band", color: "#2b6a4f" },
+  { state: "risk", label: "Watch", color: "#8e5b0b" },
+  { state: "drying", label: "Turned · drying", color: "#6e560b" },
+  { state: "critical", label: "Critical", color: "#96291f" },
 ];
 
 function clamp(value: number, lo: number, hi: number): number {
@@ -206,7 +206,7 @@ function SimChart({
       ))}
 
       <line x1={PAD.l} x2={W - PAD.r} y1={y(lines.watchAt)} y2={y(lines.watchAt)} className="sim-watch-line" />
-      <text x={PAD.l + 6} y={y(lines.watchAt) - 5} className="sim-watch-label">
+      <text x={PAD.l + 6} y={y(lines.watchAt) + 13} className="sim-watch-label">
         {lines.watchAt}% watch
       </text>
 
@@ -497,7 +497,10 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
       <div className="kpi-row">
         <article className="kpi">
           <span>Horizon</span>
-          <strong>D{day.toFixed(2)}</strong>
+          <strong>
+            {day.toFixed(2)}
+            <small>days</small>
+          </strong>
           <em>
             {running ? `running at ${speed} h / s` : "clock paused"} · of {DAYS_MAX} days
           </em>
@@ -808,7 +811,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             <div className="sim-row">
               <div>
                 <strong>Rake safety timer</strong>
-                <small>A turned pocket that has not dropped 0.5 pp re-alerts after 20 s.</small>
+                <small>A turned pocket that has not dropped 0.5 pp re-alerts after 20 seconds.</small>
               </div>
               <span className="pill green">Armed</span>
             </div>
@@ -884,7 +887,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
 
             <label className="slider-label" htmlFor="sim-day">
               <span>Simulated day</span>
-              <b>D{day.toFixed(2)}</b>
+              <b>{day.toFixed(2)} days</b>
             </label>
             <input
               id="sim-day"
@@ -925,7 +928,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             <div className="sim-totem">
               <i
                 className="sim-totem-lamp"
-                style={{ background: totem.color === "RED" ? "#ad3b2c" : totem.color === "ORANGE" ? "#b9851d" : "#2c7454" }}
+                style={{ background: totem.color === "RED" ? "#96291f" : totem.color === "ORANGE" ? "#8e5b0b" : "#2b6a4f" }}
               />
               <span>
                 <b>

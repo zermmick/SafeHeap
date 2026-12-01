@@ -104,6 +104,12 @@ export default function App() {
     }
   }, [tab]);
 
+  // A new view starts at its own heading, never at the previous tab's scroll
+  // position (which used to drop visitors into the middle of a page).
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [tab]);
+
   useEffect(() => {
     const controller = new AbortController();
     // Hold the waking panel while retries run, so the connecting state does not

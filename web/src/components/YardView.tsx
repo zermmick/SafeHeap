@@ -56,11 +56,11 @@ function layerOptions(nodes: SphereNode[]): Array<{ id: Layer; label: string; hi
 }
 
 const LEGEND: Array<{ state: NodeState; label: string; color: string }> = [
-  { state: "unknown", label: "Awaiting data", color: "#98A2A0" },
-  { state: "stable", label: "Within prototype band", color: "#22C55E" },
-  { state: "risk", label: "Prototype watch", color: "#F97316" },
-  { state: "critical", label: "Prototype critical", color: "#EF4444" },
-  { state: "drying", label: "Raked · drying", color: "#EAB308" },
+  { state: "unknown", label: "Awaiting data", color: "#6c726b" },
+  { state: "stable", label: "Within prototype band", color: "#2b6a4f" },
+  { state: "risk", label: "Prototype watch", color: "#8e5b0b" },
+  { state: "critical", label: "Prototype critical", color: "#96291f" },
+  { state: "drying", label: "Raked · drying", color: "#6e560b" },
 ];
 
 const STATE_TONE: Record<NodeState, string> = {
@@ -85,25 +85,6 @@ function nodeAction(node: SphereNode, mode: Mode): string {
       : "The reported value crosses the prototype 18% line. Verify with a calibrated reference and follow your field procedure.";
   }
   return "The reported value crosses the prototype watch line. Verify the reading and follow your field procedure.";
-}
-
-function RiskGauge({ value }: { value: number | null }) {
-  const r = 54;
-  const c = 2 * Math.PI * r;
-  const offset = c - ((value ?? 0) / 100) * c;
-  const tone = value == null ? "unknown" : value >= 65 ? "red" : value >= 35 ? "amber" : "green";
-  return (
-    <div className={`gauge ${tone}`}>
-      <svg viewBox="0 0 140 140" aria-hidden="true">
-        <circle cx="70" cy="70" r={r} className="gauge-track" />
-        <circle cx="70" cy="70" r={r} className="gauge-fill" strokeDasharray={c} strokeDashoffset={offset} />
-      </svg>
-      <div className="gauge-text">
-        <strong>{value ?? "—"}</strong>
-        <span>{value == null ? "not reported" : "/ 100"}</span>
-      </div>
-    </div>
-  );
 }
 
 function timeSince(ms: number | null): string {
@@ -153,6 +134,7 @@ export default function YardView({
   const drying = nodes.filter((n) => n.raked);
   const alertZones = [...new Set([...critical, ...risky].map((n) => n.zone))];
   const tone = waitingForMoisture ? "watch" : totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "watch" : "ok";
+  const riskTone = risk == null ? "unknown" : risk >= 65 ? "red" : risk >= 35 ? "amber" : "green";
 
   const activeNode = selected ? nodes.find((n) => n.id === selected) ?? null : null;
   const activeZone = (activeNode ? zones.find((z) => z.id === activeNode.zone) : null) ?? zones[0];
@@ -224,7 +206,7 @@ export default function YardView({
           <h1>See which part of the heap is drying too slowly.</h1>
           <p className="lede">
             {nodes.length} planned slots in a {gridDims} grid, at three depths (12, 35 and 75 cm). Each slot shows its
-            last reported reading. No physical sphere is connected yet, so the values here are sample data.
+            last reported reading; a slot that has not reported stays empty.
           </p>
         </div>
         <div className="head-meta">
@@ -276,13 +258,13 @@ export default function YardView({
                 sphere to inspect
               </p>
             </div>
-            <div className="legend">
-              {LEGEND.map((item) => (
-                <span key={item.state} className="legend-item">
-                  <i className="legend-dot" style={{ background: item.color }} /> {item.label}
-                </span>
-              ))}
-            </div>
+          </div>
+          <div className="legend legend-row">
+            {LEGEND.map((item) => (
+              <span key={item.state} className="legend-item">
+                <i className="legend-dot" style={{ background: item.color }} /> {item.label}
+              </span>
+            ))}
           </div>
 
           <div className="layer-switch" role="group" aria-label="Depth layer">
@@ -475,18 +457,6 @@ export default function YardView({
           </div>
           )}
 
-          {!activeNode && (
-            <div className="zone-detail empty">
-              <div>
-                <p className="eyebrow">Nothing selected</p>
-                <h3>Tap a sphere to zoom in on it</h3>
-                <p>
-                  The camera flies to the sphere you tap and its reported values open beside it. Tap the same sphere
-                  again, press Esc, or use “Back to yard” to pull out — nothing else clears the selection.
-                </p>
-              </div>
-            </div>
-          )}
         </section>
 
         <aside className="side">
@@ -497,19 +467,37 @@ export default function YardView({
                 <p>From sphere telemetry · not validated</p>
               </div>
             </div>
-            <RiskGauge value={risk} />
+            <div className={`risk-readout ${riskTone}`}>
+              {risk == null ? (
+                <strong className="risk-none">No index yet</strong>
+              ) : (
+                <strong>{risk}</strong>
+              )}
+              <span>{risk == null ? "awaiting telemetry" : "of 100 · batch mean"}</span>
+            </div>
+            <div
+              className="risk-meter"
+              role="img"
+              aria-label={risk == null ? "No reported risk index" : `Reported risk index ${risk} of 100`}
+            >
+              <i className="risk-zone safe" />
+              <i className="risk-zone watch" />
+              <i className="risk-zone critical" />
+              {risk != null && (
+                <span className="risk-needle" style={{ left: `${Math.min(100, Math.max(0, risk))}%` }} />
+              )}
+            </div>
+            <div className="risk-scale">
+              <span>0 calm</span>
+              <span>35 watch</span>
+              <span>65 critical</span>
+              <span>100</span>
+            </div>
             <p className="risk-copy">
               {risk == null
                 ? "No sphere has reported an edge risk index yet."
                 : `The connected spheres report a mean edge risk index of ${risk}. Review the underlying readings and calibration before acting.`}
             </p>
-            <div className="risk-scale">
-              <span>0</span>
-              <div>
-                <i style={{ width: `${risk ?? 0}%` }} />
-              </div>
-              <span>100</span>
-            </div>
             <p className="fineprint">Prototype indicator only. It is not a validated prediction of microbial growth or time to danger.</p>
           </section>
 
@@ -521,7 +509,9 @@ export default function YardView({
             onDemoCollect={onDemoCollect}
             onReset={onResetCollection}
           />
+        </aside>
 
+        <div className="yard-lower">
           <section className="panel controls" aria-label="Demo controls">
             <h2>Demo controls</h2>
             <p className="fineprint">
@@ -594,7 +584,7 @@ export default function YardView({
               Open exporter portal →
             </button>
           </section>
-        </aside>
+        </div>
       </div>
     </div>
   );
