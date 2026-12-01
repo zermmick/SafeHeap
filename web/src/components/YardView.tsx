@@ -248,7 +248,7 @@ export default function YardView({
         )}
       </div>
 
-      <div className="yard-layout">
+      <div className="yard-layout yard-layout--yard">
         <section className="panel zone-panel" aria-label="3D crystal lattice">
           <div className="panel-head">
             <div>
