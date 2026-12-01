@@ -158,6 +158,8 @@ mod tests {
         assert_eq!(restored.readings["C2-1"].moisture, Some(13.6));
         assert_eq!(restored.readings["C2-1"].temperature, Some(35.4));
         assert_eq!(restored.readings["C2-1"].seq, 7);
+        assert_eq!(restored.history.len(), 1);
+        assert_eq!(restored.history[0].moisture, Some(13.6));
         assert_eq!(restored.collected["A1-1"].source, CollectionSource::Nfc);
         assert_eq!(restored.raked["C2-1"].at_ms, 5);
 

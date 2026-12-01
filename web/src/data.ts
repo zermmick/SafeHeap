@@ -219,6 +219,7 @@ export function statusFor(mode: Mode, moisture: number): Status {
 
 /** One stored report, as `/api/batches/:id/readings` returns it. */
 export interface ReadingPoint {
+  seq: number;
   atMs: number;
   capturedAtMs: number | null;
   moistureWetBasisPct: number | null;
