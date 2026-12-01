@@ -433,6 +433,25 @@ export async function listCustomerGateways(customerId: string): Promise<Customer
   return parse(response);
 }
 
+export interface EnrolledCustomerGateway {
+  gateway: CustomerGateway;
+  /** Returned once, on creation; the server keeps only the hash. */
+  credential: string;
+}
+
+export async function enrollCustomerGateway(
+  hubId: string,
+  customerId: string,
+): Promise<EnrolledCustomerGateway> {
+  const response = await fetch(apiUrl("/api/customer/gateways"), {
+    method: "POST",
+    credentials: "include",
+    headers: customerHeaders(customerId, true),
+    body: JSON.stringify({ hubId }),
+  });
+  return parse(response);
+}
+
 export interface HealthStatus {
   status: string;
   service: string;

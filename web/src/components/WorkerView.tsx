@@ -26,6 +26,7 @@ interface Props {
   demoBusy: boolean;
   demoEnabled: boolean;
   ping: PingFlash | null;
+  onExit: () => void;
 }
 
 const LAYERS: Array<{ id: Layer; label: string; hint: string }> = [
@@ -86,6 +87,7 @@ export default function WorkerView({
   demoBusy,
   demoEnabled,
   ping,
+  onExit,
 }: Props) {
   const [layer, setLayer] = useState<Layer>("all");
   const [drawer, setDrawer] = useState(false);
@@ -232,6 +234,9 @@ export default function WorkerView({
           >
             <BellIcon />
             <span>Find ball (buzzer / LED)</span>
+          </button>
+          <button className="worker-action secondary" onClick={onExit}>
+            <span>← Back to yard</span>
           </button>
           <div className="worker-foot">
             <p className="worker-hint">
