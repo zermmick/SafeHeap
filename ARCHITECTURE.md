@@ -244,7 +244,7 @@ Implemented today: `POST /api/gateway/heartbeat`, authenticated with the enrolle
 | GET | /api/batches | List batches |
 | POST | /api/batches | Create a batch and its planned positions |
 | GET | /api/batches/{id} | Batch overview, latest positions, counts, gateway status |
-| GET | /api/batches/{id}/readings | Reading history by position/device and time range |
+| GET | /api/batches/{id}/readings | Implemented: stored readings grouped by sphere, newest points first-capped per sphere |
 | POST | /api/admin/gateways | Operator-enroll a tenant-owned hub; return one-time credential |
 | POST | /api/admin/gateways/revoke | Operator-revoke an active hub credential |
 | POST | /api/ingest | Authenticated hub uploads; idempotent |

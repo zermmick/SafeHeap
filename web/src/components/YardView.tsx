@@ -8,6 +8,7 @@ import {
   type GatewayState,
   type MeshGeometry,
   type Mode,
+  type ReadingHistory,
   type SphereNode,
   type TotemCommand,
   type Zone,
@@ -16,6 +17,7 @@ import type { BatchSummary, DemoAction } from "../api";
 import CrystalLattice, { nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "./CrystalLattice";
 import DemoPanel from "./DemoPanel";
 import RecoveryPanel from "./RecoveryPanel";
+import Sparkline from "./Sparkline";
 
 interface Props {
   batch: BatchMeta;
@@ -29,6 +31,7 @@ interface Props {
   counts: BatchCounts;
   gateway: GatewayState;
   mesh: MeshGeometry;
+  history: ReadingHistory | null;
   updatedAt: number | null;
   mode: Mode;
   frame: number;
@@ -108,6 +111,7 @@ export default function YardView({
   counts,
   gateway,
   mesh,
+  history,
   updatedAt,
   mode,
   frame,
@@ -137,6 +141,13 @@ export default function YardView({
   const riskTone = risk == null ? "unknown" : risk >= 65 ? "red" : risk >= 35 ? "amber" : "green";
 
   const activeNode = selected ? nodes.find((n) => n.id === selected) ?? null : null;
+  // A projected batch keys its readings by hardware ID while the lattice keys
+  // the sphere by slot, so match either one.
+  const activeSeries = activeNode
+    ? history?.series.find(
+        (series) => series.nodeId === activeNode.id || series.nodeId === activeNode.deviceId,
+      ) ?? null
+    : null;
   const activeZone = (activeNode ? zones.find((z) => z.id === activeNode.zone) : null) ?? zones[0];
   const telemetry = activeNode?.telemetry ?? null;
   const activeState = activeNode ? nodeState(activeNode) : "unknown";
@@ -181,7 +192,7 @@ export default function YardView({
           : `${reported} positions have reported · no reading crosses the prototype moisture lines`;
 
   const bannerBody = waitingForHardware
-    ? "Atlas is connected, but the API has received no sphere telemetry. Environmental values shown in this prototype are sample data."
+    ? "The API is connected, but it has received no sphere telemetry. Environmental values shown in this prototype are sample data."
     : waitingForMoisture
       ? "Packets have reached the API, but no moisture values are available. No moisture status can be calculated yet."
     : critical.length
@@ -354,6 +365,13 @@ export default function YardView({
               </h3>
               <span className={`node-state-chip ${activeState}`}>{nodeWord(activeNode)}</span>
               <p>{nodeAction(activeNode, mode)}</p>
+              <div className="spark-block">
+                <span className="spark-label">
+                  Moisture history · {activeSeries?.points.length ?? 0}{" "}
+                  report{(activeSeries?.points.length ?? 0) === 1 ? "" : "s"}
+                </span>
+                <Sparkline points={activeSeries?.points ?? []} mode={mode} />
+              </div>
             </div>
             <dl className="detail-grid">
               <div>
@@ -551,12 +569,16 @@ export default function YardView({
                 <dd>{counts.reporting} / {counts.planned}</dd>
               </div>
               <div>
-                <dt>Last upload</dt>
+                <dt>Last contact</dt>
                 <dd>{timeSince(gateway.receivedAtMs)}</dd>
               </div>
               <div>
                 <dt>Hub</dt>
                 <dd>{gateway.hubId ?? "Not reported"}</dd>
+              </div>
+              <div>
+                <dt>Firmware</dt>
+                <dd>{gateway.firmwareVersion ?? "Not reported"}</dd>
               </div>
               <div>
                 <dt>Queue</dt>
@@ -574,10 +596,6 @@ export default function YardView({
               <div>
                 <dt>Still to recover</dt>
                 <dd>{counts.stillToRecover ?? "Not recorded"}</dd>
-              </div>
-              <div>
-                <dt>Radio</dt>
-                <dd>ESP-NOW · planned</dd>
               </div>
             </dl>
             <button className="btn btn-ghost full" onClick={onOpenExporter}>

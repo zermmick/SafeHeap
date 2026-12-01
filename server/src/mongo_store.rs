@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::CustomerReading;
 use crate::data::{
     CustomerBatchRecord, CustomerGatewayRecord, CustomerMembership, CustomerSphereRecord,
-    GatewayStatus, TenantId, reading_dedupe_key,
+    GatewayStatus, HistoryReading, TenantId, reading_dedupe_key,
 };
 use crate::heap::{self, HeapRuntime, SensorTelemetry};
 
@@ -95,6 +95,36 @@ struct ReadingDocument {
     #[serde(default)]
     telemetry: SensorTelemetry,
     received_at_ms: i64,
+}
+
+impl ReadingDocument {
+    fn history_row(self) -> HistoryReading {
+        let ReadingDocument {
+            node_id,
+            device_id,
+            seq,
+            captured_at_ms,
+            risk_level,
+            moisture,
+            temperature,
+            telemetry,
+            received_at_ms,
+            ..
+        } = self;
+        HistoryReading {
+            node_id,
+            device_id: Some(device_id).filter(|id| !id.trim().is_empty()),
+            seq,
+            received_at_ms,
+            captured_at_ms: telemetry.captured_at_epoch_ms.or(captured_at_ms),
+            moisture_wet_basis_pct: telemetry.moisture_wet_basis_pct.or(moisture),
+            temperature_c: telemetry.temperature_c.or(temperature),
+            risk_level: telemetry
+                .risk_level
+                .map(heap::risk_level_label)
+                .or(risk_level),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -513,6 +543,65 @@ impl MongoStore {
             return Err("sphere tenant does not match the requested tenant".to_string());
         }
         self.register_customer_sphere(sphere).await
+    }
+
+    /// Stored readings for one customer batch, newest first so the caller can
+    /// cap the window without loading the whole collection.
+    pub async fn customer_reading_history_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        batch_id: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryReading>, String> {
+        self.reading_history(
+            doc! {
+                "batchId": batch_id,
+                "batchKind": "customer",
+                "tenantId": tenant_id.as_str(),
+            },
+            limit,
+        )
+        .await
+    }
+
+    /// Stored readings for the public demo fixture. Legacy rows written before
+    /// `batchKind` existed have no value, so only customer rows are excluded.
+    pub async fn demo_reading_history(
+        &self,
+        batch_id: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryReading>, String> {
+        self.reading_history(
+            doc! {
+                "batchId": batch_id,
+                "batchKind": { "$ne": "customer" },
+            },
+            limit,
+        )
+        .await
+    }
+
+    async fn reading_history(
+        &self,
+        filter: Document,
+        limit: usize,
+    ) -> Result<Vec<HistoryReading>, String> {
+        let mut cursor = self
+            .readings
+            .find(filter)
+            .sort(doc! { "receivedAtMs": -1 })
+            .limit(limit as i64)
+            .await
+            .map_err(|_| "MongoDB reading history query failed".to_string())?;
+        let mut rows = Vec::new();
+        while let Some(reading) = cursor
+            .try_next()
+            .await
+            .map_err(|_| "MongoDB reading history cursor failed".to_string())?
+        {
+            rows.push(reading.history_row());
+        }
+        Ok(rows)
     }
 
     /// Latest reading per node for one customer batch, so the customer UI can

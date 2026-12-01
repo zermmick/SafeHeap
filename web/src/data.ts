@@ -206,6 +206,7 @@ export function thresholds(mode: Mode) {
   return { ...band(mode), unit: "wb" };
 }
 
+
 /** Same rule the API applies to every reported reading. */
 export function statusFor(mode: Mode, moisture: number): Status {
   const spec = band(mode);
@@ -214,4 +215,53 @@ export function statusFor(mode: Mode, moisture: number): Status {
   if (over) return "RED";
   if (moisture >= spec.watchAt) return "WATCH";
   return "GREEN";
+}
+
+/** One stored report, as `/api/batches/:id/readings` returns it. */
+export interface ReadingPoint {
+  atMs: number;
+  capturedAtMs: number | null;
+  moistureWetBasisPct: number | null;
+  temperatureC: number | null;
+  riskLevel: RiskLevel | null;
+}
+
+export interface ReadingSeries {
+  nodeId: string;
+  hardwareId: string | null;
+  /** Oldest first, already capped by the API. */
+  points: ReadingPoint[];
+}
+
+export interface ReadingHistory {
+  batchId: string;
+  series: ReadingSeries[];
+}
+
+function csvCell(value: string | number | null): string {
+  if (value == null) return "";
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** The stored readings as CSV: one row per report, no derived values. */
+export function readingsCsv(history: ReadingHistory): string {
+  const rows: Array<Array<string | number | null>> = [
+    ["batch_id", "sphere", "hardware_id", "received_at", "captured_at", "moisture_pct_wb", "temperature_c", "risk_level"],
+  ];
+  for (const series of history.series) {
+    for (const point of series.points) {
+      rows.push([
+        history.batchId,
+        series.nodeId,
+        series.hardwareId,
+        new Date(point.atMs).toISOString(),
+        point.capturedAtMs == null ? null : new Date(point.capturedAtMs).toISOString(),
+        point.moistureWetBasisPct,
+        point.temperatureC,
+        point.riskLevel,
+      ]);
+    }
+  }
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

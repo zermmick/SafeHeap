@@ -1,4 +1,14 @@
-import { thresholds, type BatchMeta, type Mode, type Point, type SphereNode, type Status, type Zone } from "../data";
+import {
+  readingsCsv,
+  thresholds,
+  type BatchMeta,
+  type Mode,
+  type Point,
+  type ReadingHistory,
+  type SphereNode,
+  type Status,
+  type Zone,
+} from "../data";
 import DryingCurve from "./DryingCurve";
 
 interface Props {
@@ -6,6 +16,7 @@ interface Props {
   zones: Zone[];
   nodes: SphereNode[];
   curve: Point[];
+  history: ReadingHistory | null;
   mode: Mode;
   frame: number;
   risk: number | null;
@@ -14,7 +25,17 @@ interface Props {
 
 const LABEL: Record<Status, string> = { GREEN: "Within prototype band", WATCH: "Watch line", RED: "Critical line" };
 
-export default function ExporterView({ batch, zones, nodes, curve, mode, frame, risk, onOpenCertificate }: Props) {
+export default function ExporterView({
+  batch,
+  zones,
+  nodes,
+  curve,
+  history,
+  mode,
+  frame,
+  risk,
+  onOpenCertificate,
+}: Props) {
   const current = curve[frame] ?? curve[curve.length - 1];
   const reporting = nodes.filter((node) => node.detected && node.telemetry);
   const measured = reporting
@@ -29,6 +50,20 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
     (a, b) => (b.telemetry?.moistureWetBasisPct ?? -Infinity) - (a.telemetry?.moistureWetBasisPct ?? -Infinity),
   );
   const { targetLow, targetHigh } = thresholds(mode);
+  const storedReadings = history?.series.reduce((sum, series) => sum + series.points.length, 0) ?? 0;
+
+  function handleExport() {
+    if (!history || storedReadings === 0) return;
+    const blob = new Blob([readingsCsv(history)], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${batch.id}-readings.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 
   return (
     <div className="view">
@@ -37,11 +72,15 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
           <p className="eyebrow">Exporter portal · {batch.id}</p>
           <h1>Show a buyer how the batch dried.</h1>
           <p className="lede">
-            Reports arrive per sphere, and the process record lists them next to the batch. The curve below is an
-            illustrative profile until the hub supplies history, and nothing here is signed yet.
+            Reports arrive per sphere and are kept as a history you can export. The curve below is an illustrative
+            profile; the reading table and the CSV are what the hub actually reported, and nothing here is signed
+            yet.
           </p>
         </div>
         <div className="head-actions">
+          <button className="btn btn-ghost" onClick={handleExport} disabled={storedReadings === 0}>
+            Export readings CSV
+          </button>
           <button className="btn btn-primary" onClick={onOpenCertificate}>
             Open process record
           </button>
@@ -124,7 +163,10 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
         <div className="panel-head">
           <div>
             <h2>Latest hardware readings</h2>
-            <p>{reporting.length} positions have reported · latest sensor values only</p>
+            <p>
+              {reporting.length} positions have reported · {storedReadings} stored reading
+              {storedReadings === 1 ? "" : "s"}
+            </p>
           </div>
           <span className="muted">{reporting.length ? "Telemetry received" : "Awaiting telemetry"}</span>
         </div>

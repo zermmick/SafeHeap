@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   collectNode,
   fetchBatch,
+  fetchReadingHistory,
   health,
   listBatches,
   pingNode,
@@ -11,7 +12,7 @@ import {
   type BatchSummary,
   type DemoAction,
 } from "./api";
-import type { CollectionSource, Mode } from "./data";
+import type { CollectionSource, Mode, ReadingHistory } from "./data";
 import YardView from "./components/YardView";
 import WorkerView, { type PingFlash } from "./components/WorkerView";
 import ExporterView from "./components/ExporterView";
@@ -33,6 +34,8 @@ const TABS: Array<{ id: Tab; label: string }> = [
 ];
 
 const POLL_MS = 4000;
+/** Stored readings move slower than the latest value, so they poll slower. */
+const HISTORY_POLL_MS = 15_000;
 /** A sleeping free Render instance takes about a minute to answer. */
 const WAKE_WINDOW_MS = 90_000;
 const WAKE_RETRY_MS = 5_000;
@@ -48,6 +51,7 @@ export default function App() {
   const [selected, setSelected] = useState("");
   const [certOpen, setCertOpen] = useState(false);
   const [data, setData] = useState<BatchResponse | null>(null);
+  const [history, setHistory] = useState<ReadingHistory | null>(null);
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [batchId, setBatchId] = useState("");
   const knownBatchIds = useRef<Set<string>>(new Set());
@@ -189,6 +193,31 @@ export default function App() {
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [batchId, mode]);
+
+  // Stored readings, not just the latest value: the yard draws a sphere's
+  // trend and the record exports the same rows from this one response.
+  useEffect(() => {
+    if (!batchId) {
+      setHistory(null);
+      return;
+    }
+    const controller = new AbortController();
+    const load = () => {
+      fetchReadingHistory(batchId, 40, controller.signal)
+        .then(setHistory)
+        .catch(() => {
+          // The batch poll already reports a dead API; missing history must
+          // not blank the yard.
+        });
+    };
+    setHistory(null);
+    load();
+    const timer = window.setInterval(load, HISTORY_POLL_MS);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [batchId]);
 
   // Returning from the Hardware tab should show a batch created there.
   useEffect(() => {
@@ -460,6 +489,7 @@ export default function App() {
                 counts={data.counts}
                 gateway={data.gateway}
                 mesh={data.mesh}
+                history={history}
                 updatedAt={updatedAt}
                 mode={mode}
                 frame={frame}
@@ -496,6 +526,7 @@ export default function App() {
                 zones={data.zones}
                 nodes={data.nodes}
                 curve={data.curve}
+                history={history}
                 mode={mode}
                 frame={frame}
                 risk={data.risk}
