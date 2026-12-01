@@ -51,12 +51,20 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
       <div className="kpi-row">
         <article className="kpi">
           <span>Mean reported moisture</span>
-          <strong>{meanMoisture == null ? "—" : meanMoisture.toFixed(1)}<small>{meanMoisture == null ? "" : "% wb"}</small></strong>
+          {meanMoisture == null ? (
+            <strong className="kpi-none">No data</strong>
+          ) : (
+            <strong>{meanMoisture.toFixed(1)}<small>% wb</small></strong>
+          )}
           <em>{measured.length} sensor readings · target {targetLow}–{targetHigh}%</em>
         </article>
         <article className="kpi">
           <span>Wettest reported sphere</span>
-          <strong>{wettest == null ? "—" : wettest.toFixed(1)}<small>{wettest == null ? "" : "% wb"}</small></strong>
+          {wettest == null ? (
+            <strong className="kpi-none">No data</strong>
+          ) : (
+            <strong>{wettest.toFixed(1)}<small>% wb</small></strong>
+          )}
           <em>{wettest == null ? "Waiting for moisture packets" : red ? "Above the prototype action line" : "Prototype threshold only"}</em>
         </article>
         <article className="kpi">
@@ -66,7 +74,7 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
         </article>
         <article className={`kpi ${red ? "alert" : ""}`}>
           <span>Process record</span>
-          <strong>Preview only</strong>
+          <strong className="kpi-word">Preview only</strong>
           <em>{measured.length ? "Still unsigned" : "Waiting for sensor data"}</em>
         </article>
       </div>
@@ -97,7 +105,7 @@ export default function ExporterView({ batch, zones, nodes, curve, mode, frame, 
             <div><dt>Batch</dt><dd>{batch.id}</dd></div>
             <div><dt>Yard</dt><dd>{batch.yard}</dd></div>
             <div><dt>Started</dt><dd>{batch.started}</dd></div>
-            <div><dt>Crop mode</dt><dd>{mode === "copra" ? "MODE_COPRA" : "MODE_COCO_PEAT"}</dd></div>
+            <div><dt>Crop mode</dt><dd>{mode === "copra" ? "Copra" : "Coco peat"}</dd></div>
             <div><dt>Calibration</dt><dd>{batch.calibration}</dd></div>
             <div><dt>Reported edge risk index</dt><dd>{risk == null ? "—" : `${risk} / 100`}</dd></div>
           </dl>

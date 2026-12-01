@@ -25,8 +25,8 @@ export default function DryingCurve({ points, mode, frame }: Props) {
     <svg className="curve" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Moisture drying curve for ${mode}`}>
       <defs>
         <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#b4552d" stopOpacity="0.26" />
-          <stop offset="100%" stopColor="#b4552d" stopOpacity="0" />
+          <stop offset="0%" stopColor="#22483a" stopOpacity="0.18" />
+          <stop offset="100%" stopColor="#22483a" stopOpacity="0" />
         </linearGradient>
       </defs>
 
@@ -68,7 +68,7 @@ export default function DryingCurve({ points, mode, frame }: Props) {
       <line x1={x(frame)} x2={x(frame)} y1={PAD.t} y2={H - PAD.b} className="cursor-line" />
       <circle cx={x(frame)} cy={y(current.mc)} r="5.5" className="cursor-dot" />
       <g>
-        <rect x={Math.min(x(frame) + 10, W - 138)} y={PAD.t + 6} width="124" height="44" rx="8" className="cursor-tag" />
+        <rect x={Math.min(x(frame) + 10, W - 138)} y={PAD.t + 6} width="124" height="44" rx="2" className="cursor-tag" />
         <text x={Math.min(x(frame) + 22, W - 126)} y={PAD.t + 24} className="cursor-tag-label">
           Day {(current.hour / 24).toFixed(1)}
         </text>

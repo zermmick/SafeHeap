@@ -93,24 +93,26 @@ export default function WorkerView({
   const alertCount = totem.activeAlertNodes.length;
   const headline =
     node.simulated
-      ? "DEMO ALERT PREVIEW"
+      ? "Demo alert preview"
       : status === "unknown"
-      ? "WAITING FOR SENSOR DATA"
+      ? "Waiting for sensor data"
       : totem.color === "RED"
-        ? "REPORTED READING · CHECK"
+        ? "Check the reported reading"
         : totem.color === "ORANGE"
-          ? "PROTOTYPE WATCH"
-          : "NO REPORTED ALERT";
+          ? "Prototype watch"
+          : "No reported alert";
   const stateText =
     node.simulated
-      ? "SIMULATED DATA ONLY"
+      ? "Simulated data only"
       : status === "unknown"
-        ? "AWAITING MOISTURE DATA"
+        ? "Awaiting moisture data"
         : needsAction
-          ? "PROTOTYPE THRESHOLD CROSSED"
+          ? "Prototype threshold crossed"
           : status === "drying"
-            ? "RAKE ACTION RECORDED"
-            : "WITHIN PROTOTYPE BAND";
+            ? "Rake action recorded"
+            : "Within prototype band";
+  // A silent yard is neutral, not green: green means a reading came in clear.
+  const totemTone = status === "unknown" && !node.simulated ? "idle" : totem.color.toLowerCase();
 
   // Follow a *new* alert once, instead of re-selecting on every poll. Otherwise
   // clearing the selection is immediately undone while the totem is alerting.
@@ -141,7 +143,7 @@ export default function WorkerView({
 
   return (
     <div className="view worker-view">
-      <div className={`worker-totem ${totem.color.toLowerCase()}`} role="status" aria-live="polite">
+      <div className={`worker-totem ${totemTone}`} role="status" aria-live="polite">
         <div className="worker-totem-main">
           <span className="worker-lamp" aria-hidden="true" />
           <h1>{headline}</h1>
@@ -196,8 +198,8 @@ export default function WorkerView({
       <div className="worker-dock">
         <div className="worker-card">
           <div className="worker-card-id">
-            <span className="worker-zone">{node.zone}</span>
-            <span className="worker-layer">{nodeLayerLabel(node)}</span>
+            <span className="worker-zone">{node.id}</span>
+            <span className="worker-layer">{node.zone} · {nodeLayerLabel(node)}</span>
           </div>
           <span className={`worker-state ${status}`}>{stateText}</span>
         </div>
@@ -209,27 +211,29 @@ export default function WorkerView({
             disabled={!active || !needsAction || demoBusy}
           >
             <RakeIcon />
-            <span>{node.raked ? "RAKED — DRYING" : "TURNED THE HEAP / RAKED"}</span>
+            <span>{node.raked ? "Raked — drying" : "Record raking"}</span>
           </button>
           <button className="worker-action secondary" onClick={() => onPing(node.id)} disabled={!active}>
             <BellIcon />
-            <span>FIND BALL (BUZZER / LED)</span>
+            <span>Find ball (buzzer / LED)</span>
           </button>
-          <p className="worker-hint">
-            {ping && ping.id === node.id
-              ? ping.simulated
-                ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
-                : `Buzzer and LED on ${node.id} are active`
-              : needsAction
-                ? "This button records that you turned this heap; it does not activate hardware."
-                : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
-          </p>
+          <div className="worker-foot">
+            <p className="worker-hint">
+              {ping && ping.id === node.id
+                ? ping.simulated
+                  ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
+                  : `Buzzer and LED on ${node.id} are active`
+                : needsAction
+                  ? "This button records that you turned this heap; it does not activate hardware."
+                  : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
+            </p>
+            <button className="worker-demo" onClick={() => setDrawer(true)}>
+              <GearIcon />
+              Demo controls
+            </button>
+          </div>
         </div>
       </div>
-
-      <button className="worker-gear" onClick={() => setDrawer(true)} aria-label="Open demo simulator">
-        <GearIcon />
-      </button>
 
       {drawer && (
         <div className="demo-drawer" role="dialog" aria-label="Demo simulator" onClick={() => setDrawer(false)}>

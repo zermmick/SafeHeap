@@ -35,6 +35,17 @@ function timeLabel(ms: number | null): string {
   return new Date(ms).toLocaleString();
 }
 
+/** Compact timestamp for the dense sphere table. */
+function tableTime(ms: number | null): string {
+  if (ms == null) return "—";
+  return new Date(ms).toLocaleString(undefined, {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function latestReadingLabel(reading: CustomerReading | undefined): string {
   if (!reading) return "—";
   const parts: string[] = [];
@@ -388,6 +399,335 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
   const atPlannedCount = detail
     ? detail.counts.registered >= detail.batch.plannedSpheres
     : false;
+
+  // Embedded in the dashboard: a full workspace, not a form stack. The
+  // standalone setup page keeps its own layout below.
+  if (embedded) {
+    return (
+      <div className="hw">
+        <header className="hw-head">
+          <div>
+            <p className="eyebrow">Hardware · open demo workspace</p>
+            <h1>Register hardware and watch it report</h1>
+            <p className="hw-lede">
+              Only registered hardware can upload telemetry. Every accepted packet updates the sphere&apos;s last
+              report and latest reading, and the table refreshes on its own every five seconds. Deploy and recovery
+              are explicit events, never inferred from a missing packet.
+            </p>
+            <p className="hw-note">
+              {authLoading
+                ? "Checking sign-in status…"
+                : user
+                  ? "Signed in. These batches and spheres belong to the open demo workspace."
+                  : "Signed out · open demo workspace. Batches and spheres added here are visible to everyone on this demo."}
+            </p>
+          </div>
+          <div className="hw-head-actions">
+            <button className="btn btn-ghost" onClick={handleRefresh} disabled={busy || !canManage}>
+              Refresh
+            </button>
+          </div>
+        </header>
+
+        {error ? (
+          <p className="sample-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+
+        <div className="hw-layout">
+          <aside className="panel hw-batches" aria-label="Batches">
+            <div className="panel-head compact">
+              <div>
+                <h2>Batches</h2>
+              </div>
+              <span className="hw-count">{batches.length}</span>
+            </div>
+
+            {batches.length === 0 ? (
+              <p className="sample-empty">No batches yet. Create the first one below.</p>
+            ) : (
+              <ul className="hw-batch-list">
+                {batches.map((batch) => (
+                  <li key={batch.id}>
+                    <button
+                      className={batch.id === selectedId ? "hw-batch active" : "hw-batch"}
+                      onClick={() => setSelectedId(batch.id)}
+                      aria-pressed={batch.id === selectedId}
+                    >
+                      <b>{batch.heap}</b>
+                      <small>
+                        <span>{batch.id}</span>
+                        <span>{batch.plannedSpheres} planned</span>
+                      </small>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="hw-new">
+              <h3>New batch</h3>
+              <label className="hw-field">
+                <span>Customer</span>
+                <input value={form.customer} onChange={(event) => patchForm({ customer: event.target.value })} />
+              </label>
+              <label className="hw-field">
+                <span>Heap name</span>
+                <input value={form.heap} onChange={(event) => patchForm({ heap: event.target.value })} />
+              </label>
+              <div className="hw-field-row">
+                <label className="hw-field">
+                  <span>Yard</span>
+                  <input value={form.yard} onChange={(event) => patchForm({ yard: event.target.value })} />
+                </label>
+                <label className="hw-field">
+                  <span>Planned spheres</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    required
+                    placeholder="1–500"
+                    value={form.plannedSpheres}
+                    onChange={(event) => patchForm({ plannedSpheres: event.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="hw-field-row">
+                <label className="hw-field">
+                  <span>Crop mode</span>
+                  <select
+                    value={form.cropMode}
+                    onChange={(event) => patchForm({ cropMode: event.target.value as Mode })}
+                  >
+                    <option value="copra">Copra</option>
+                    <option value="peat">Coco peat</option>
+                  </select>
+                </label>
+                <label className="hw-field">
+                  <span>Weight kg (optional)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={form.weightKg}
+                    onChange={(event) => patchForm({ weightKg: event.target.value })}
+                  />
+                </label>
+              </div>
+              <label className="hw-field">
+                <span>Batch ID</span>
+                <input value={form.batchId} onChange={(event) => patchForm({ batchId: event.target.value })} />
+              </label>
+              <button className="btn btn-primary" onClick={handleCreate} disabled={busy || !canManage}>
+                Create batch
+              </button>
+            </div>
+          </aside>
+
+          <div className="hw-main">
+            <section className="panel hw-detail" aria-label="Selected batch">
+              {detail ? (
+                <>
+                  <div className="panel-head">
+                    <div>
+                      <p className="eyebrow">Selected batch</p>
+                      <h2>{detail.batch.heap}</h2>
+                      <p>
+                        {detail.batch.id} · {detail.batch.yard} ·{" "}
+                        {detail.batch.cropMode === "copra" ? "Copra" : "Coco peat"}
+                      </p>
+                    </div>
+                    <span className={`pill ${atPlannedCount ? "amber" : "green"}`}>
+                      {detail.counts.registered} / {detail.counts.planned} registered
+                    </span>
+                  </div>
+
+                  <dl className="hw-counts">
+                    <div><dt>Planned</dt><dd>{detail.counts.planned}</dd></div>
+                    <div><dt>Registered</dt><dd>{detail.counts.registered}</dd></div>
+                    <div><dt>Deployed</dt><dd>{detail.counts.deployed}</dd></div>
+                    <div><dt>Reporting</dt><dd>{detail.counts.reporting}</dd></div>
+                    <div><dt>Recovered</dt><dd>{detail.counts.collected}</dd></div>
+                    <div><dt>Still out</dt><dd>{detail.counts.stillToRecover}</dd></div>
+                  </dl>
+
+                  <div className="hw-register">
+                    <label className="hw-field">
+                      <span>Stable hardware ID</span>
+                      <input
+                        value={hardwareId}
+                        placeholder="e.g. SH-01A4"
+                        onChange={(event) => setHardwareId(event.target.value)}
+                      />
+                    </label>
+                    <label className="hw-field">
+                      <span>Label (optional)</span>
+                      <input value={label} onChange={(event) => setLabel(event.target.value)} />
+                    </label>
+                    <button
+                      className="btn btn-primary"
+                      onClick={handleRegister}
+                      disabled={busy || !canManage || !hardwareId.trim() || atPlannedCount}
+                    >
+                      {atPlannedCount ? "Count reached" : "Register sphere"}
+                    </button>
+                  </div>
+
+                  <div className="hw-subhead">
+                    <h3>
+                      Registered spheres <span className="hw-count">({detail.spheres.length})</span>
+                    </h3>
+                    <label className="hw-source">
+                      Recovery source
+                      <select
+                        value={source}
+                        onChange={(event) => setSource(event.target.value as CustomerCollectionSource)}
+                      >
+                        <option value="MANUAL">Manual</option>
+                        <option value="QR">QR</option>
+                        <option value="NFC">NFC</option>
+                        <option value="GATEWAY">Gateway</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {detail.spheres.length === 0 ? (
+                    <p className="hw-empty">No spheres registered for this batch yet.</p>
+                  ) : (
+                    <div className="hw-table-wrap">
+                      <table className="hw-table">
+                        <thead>
+                          <tr>
+                            <th>Sphere</th>
+                            <th>Deployed</th>
+                            <th>Last report</th>
+                            <th>Latest reading</th>
+                            <th>Recovery</th>
+                            <th aria-label="Actions" />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {detail.spheres.map((sphere) => (
+                            <tr key={sphere.id}>
+                              <td>
+                                <b>{sphere.hardwareId}</b>
+                                {sphere.label ? <small>{sphere.label}</small> : null}
+                              </td>
+                              <td>{sphere.deployedAtMs == null ? "Not deployed" : tableTime(sphere.deployedAtMs)}</td>
+                              <td>{tableTime(sphere.lastReportingAtMs)}</td>
+                              <td>
+                                {latestReadingLabel(
+                                  detail.readings?.find((reading) => reading.nodeId === sphere.hardwareId),
+                                )}
+                              </td>
+                              <td>
+                                {sphere.collectedAtMs == null
+                                  ? "Not recovered"
+                                  : `${sphere.collectionSource ?? "MANUAL"} · ${tableTime(sphere.collectedAtMs)}`}
+                              </td>
+                              <td>
+                                <div className="hw-actions">
+                                  <button
+                                    className="btn btn-ghost"
+                                    onClick={() => handleDeploy(sphere.hardwareId)}
+                                    disabled={
+                                      busy ||
+                                      !canManage ||
+                                      sphere.deployedAtMs != null ||
+                                      sphere.collectedAtMs != null
+                                    }
+                                  >
+                                    Deploy
+                                  </button>
+                                  <button
+                                    className="btn btn-ghost"
+                                    onClick={() => handleCollect(sphere.hardwareId)}
+                                    disabled={busy || !canManage || sphere.collectedAtMs != null}
+                                  >
+                                    Recover
+                                  </button>
+                                  <button
+                                    className="btn btn-ghost"
+                                    onClick={() => handleRemove(sphere.hardwareId)}
+                                    disabled={busy || !canManage || sphere.lastReportingAtMs != null}
+                                    title={
+                                      sphere.lastReportingAtMs != null
+                                        ? "A sphere that has reported readings keeps its record"
+                                        : "Remove this registration"
+                                    }
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <p className="hw-note">
+                    Deploy and recover record events against this registration; they do not command hardware. Only a
+                    registered sphere&apos;s packets update these rows.
+                  </p>
+                </>
+              ) : (
+                <p className="hw-empty">Select a batch to see its counts and registered spheres.</p>
+              )}
+            </section>
+
+            <section className="panel hw-hubs" aria-label="Hubs">
+              <div className="panel-head compact">
+                <div>
+                  <h2>Hubs</h2>
+                  <p>
+                    Enrolled by a SafeHeap administrator. Online means a heartbeat inside the API&apos;s{" "}
+                    {onlineWindowSeconds}-second window.
+                  </p>
+                </div>
+                <span className="hw-count">{gateways.length}</span>
+              </div>
+              {!user ? (
+                <p className="hw-empty">Sign in to see the hubs enrolled for this customer.</p>
+              ) : gateways.length === 0 ? (
+                <p className="hw-empty">No hubs are enrolled for this customer yet.</p>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Hub</th>
+                        <th>Status</th>
+                        <th>Last heartbeat</th>
+                        <th>Firmware</th>
+                        <th>Queued readings</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {gateways.map((gateway) => (
+                        <tr key={gateway.hubId}>
+                          <td><b>{gateway.hubId}</b></td>
+                          <td>
+                            {gateway.online ? "Online" : "Offline"}
+                            {gateway.status === "revoked" ? " · revoked" : ""}
+                          </td>
+                          <td>{tableTime(gateway.lastSeenAtMs)}</td>
+                          <td>{gateway.firmwareVersion ?? "—"}</td>
+                          <td>{gateway.queueDepth ?? "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <main className={embedded ? "sample-page sample-embedded" : "sample-page"}>

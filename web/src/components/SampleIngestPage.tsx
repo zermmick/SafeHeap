@@ -204,11 +204,11 @@ export default function SampleIngestPage() {
           {error ? <p className="sample-error">{error}</p> : null}
 
           <div className="sample-metrics">
-            <div><span>Accepted</span><b>{last?.accepted ?? "—"}</b></div>
-            <div><span>Duplicates</span><b>{last?.duplicates ?? "—"}</b></div>
-            <div><span>Stored</span><b>{last?.stored ?? "—"}</b></div>
-            <div><span>Unmapped</span><b>{last?.unmapped ?? "—"}</b></div>
-            <div><span>Rejected</span><b>{last?.rejected ?? "—"}</b></div>
+            <div><span>Accepted</span><b className={last ? undefined : "sample-none"}>{last?.accepted ?? "—"}</b></div>
+            <div><span>Duplicates</span><b className={last ? undefined : "sample-none"}>{last?.duplicates ?? "—"}</b></div>
+            <div><span>Stored</span><b className={last ? undefined : "sample-none"}>{last?.stored ?? "—"}</b></div>
+            <div><span>Unmapped</span><b className={last ? undefined : "sample-none"}>{last?.unmapped ?? "—"}</b></div>
+            <div><span>Rejected</span><b className={last ? undefined : "sample-none"}>{last?.rejected ?? "—"}</b></div>
           </div>
 
           <h3 className="sample-subhead">Upload history</h3>
