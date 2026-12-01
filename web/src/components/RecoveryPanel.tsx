@@ -5,6 +5,7 @@ interface Props {
   collection: CollectionSummary;
   nodes: SphereNode[];
   busy: boolean;
+  demoEnabled: boolean;
   onCollect: (id: string, source: CollectionSource) => void;
   onDemoCollect: () => void;
   onReset: () => void;
@@ -26,6 +27,7 @@ export default function RecoveryPanel({
   collection,
   nodes,
   busy,
+  demoEnabled,
   onCollect,
   onDemoCollect,
   onReset,
@@ -86,39 +88,48 @@ export default function RecoveryPanel({
         <i style={{ width: `${progress}%` }} />
       </div>
 
-      <form className="scan-form" onSubmit={submit}>
-        <label htmlFor="scan">Log a recovered sphere</label>
-        <div className="scan-row">
-          <input
-            id="scan"
-            value={scan}
-            onChange={(event) => {
-              setScan(event.target.value);
-              setError("");
-            }}
-            placeholder="Sphere ID, e.g. C2-3"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <button className="btn btn-primary" type="submit">
-            Log sphere
-          </button>
-        </div>
-      </form>
-      {error && (
-        <p className="scan-error" role="alert">
-          {error}
+      {demoEnabled ? (
+        <>
+          <form className="scan-form" onSubmit={submit}>
+            <label htmlFor="scan">Log a recovered sphere</label>
+            <div className="scan-row">
+              <input
+                id="scan"
+                value={scan}
+                onChange={(event) => {
+                  setScan(event.target.value);
+                  setError("");
+                }}
+                placeholder="Sphere ID, e.g. C2-3"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <button className="btn btn-primary" type="submit">
+                Log sphere
+              </button>
+            </div>
+          </form>
+          {error && (
+            <p className="scan-error" role="alert">
+              {error}
+            </p>
+          )}
+
+          <div className="recovery-demo">
+            <button className="btn btn-ghost" onClick={onDemoCollect} disabled={busy}>
+              Collect 3 (demo)
+            </button>
+            <button className="btn btn-ghost" onClick={onReset} disabled={busy}>
+              Reset collection
+            </button>
+          </div>
+        </>
+      ) : (
+        <p className="fineprint">
+          Recovery logging is switched off on this deployment. The planned, reported and collected counts above are the
+          stored record.
         </p>
       )}
-
-      <div className="recovery-demo">
-        <button className="btn btn-ghost" onClick={onDemoCollect} disabled={busy}>
-          Collect 3 (demo)
-        </button>
-        <button className="btn btn-ghost" onClick={onReset} disabled={busy}>
-          Reset collection
-        </button>
-      </div>
 
       {recent.length > 0 && (
         <ul className="recent-list">

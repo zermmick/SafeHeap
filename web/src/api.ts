@@ -433,9 +433,17 @@ export async function listCustomerGateways(customerId: string): Promise<Customer
   return parse(response);
 }
 
-export async function health(
-  signal?: AbortSignal,
-): Promise<{ status: string; service: string; version: string; storage: "mongodb" | "local-json" }> {
+export interface HealthStatus {
+  status: string;
+  service: string;
+  version: string;
+  storage: "mongodb" | "local-json";
+  /** Absent on an older server; treat a missing value as enabled. */
+  demoMutationsEnabled?: boolean;
+  oidcEnabled?: boolean;
+}
+
+export async function health(signal?: AbortSignal): Promise<HealthStatus> {
   const response = await fetch(apiUrl("/api/health"), { signal });
   return parse(response);
 }
