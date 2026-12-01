@@ -10,6 +10,9 @@ SafeHeap.zip
 CP210x_Universal_Windows_Driver/
 .freebuff/
 
+# Real Wi-Fi credentials for a ball board
+firmware/safeheap_ball/config.h
+
 # Local dev noise
 server/api.log
 server/ingest-test.log

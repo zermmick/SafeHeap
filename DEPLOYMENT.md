@@ -254,7 +254,9 @@ dedicated non-Atlas URI that must never reuse the live `MONGODB_URI`.
   per-hub gateway credentials are implemented.
 - Verified deployment/recovery lifecycle; `deployed` and `stillToRecover`
   remain unavailable.
-- Firmware, field-validated calibration, real radio mesh testing, surveyed
-  coordinates, and live hardware verification.
+- Field-validated calibration, real radio mesh testing, surveyed coordinates,
+  and live hardware verification. `firmware/safeheap_ball/` is a reference
+  Wi-Fi ball sketch for temperature/humidity only; it is not a production hub
+  and reports no moisture.
 - Validated microbial-growth timing; keep immediate safety decisions on the
   gateway rather than the cloud dashboard.
