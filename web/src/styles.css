@@ -3989,9 +3989,20 @@ td small {
 }
 
 @media (max-width: 720px) {
+  /* Three rows: brand, status + crop mode, then the tab strip. Sharing one row
+     squeezed the pill and the mode switch into the brand's space and they
+     painted on top of "SafeHeap". */
   .topbar-inner {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 8px;
     padding: 8px 16px 6px;
     gap: 10px;
+  }
+
+  .brand {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
   }
 
   .brand small {
@@ -3999,7 +4010,17 @@ td small {
   }
 
   .top-actions {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: stretch;
+    justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .tabs {
+    grid-column: 1;
+    grid-row: 3;
   }
 
   .mode-switch button {
@@ -4247,10 +4268,12 @@ td small {
 }
 
 @media (max-width: 430px) {
+  /* The actions now own a full-width row, so keep status and crop mode side
+     by side instead of stacking them against the right edge. */
   .top-actions {
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 5px;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
   }
 
   .demo-pill {
