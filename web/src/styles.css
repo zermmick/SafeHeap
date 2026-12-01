@@ -448,6 +448,8 @@ main {
 .head-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 10px;
   flex: none;
 }
@@ -961,6 +963,19 @@ main {
 .worker-canvas > div:first-child {
   position: absolute;
   inset: 0;
+}
+
+.lattice-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #eee5d3;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .canvas-hint {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import {
   AW_GATE,
   band,
@@ -12,7 +12,9 @@ import {
   type TotemCommand,
   type Zone,
 } from "../data";
-import CrystalLattice, { type Layer } from "./CrystalLattice";
+import type { Layer } from "../lattice";
+
+const CrystalLattice = lazy(() => import("./CrystalLattice"));
 
 type BandId = "surface" | "mid" | "bottom" | "core";
 
@@ -572,17 +574,19 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             </div>
 
             <div className="yard-canvas sim-canvas" aria-label={`Simulated lattice with ${simNodes.length} spheres`}>
-              <CrystalLattice
-                nodes={simNodes}
-                zones={simZones}
-                totem={totem}
-                selected={selected}
-                onSelect={setSelected}
-                layer={layer}
-                pingedId={null}
-                pingAt={null}
-                resetView={resetView}
-              />
+              <Suspense fallback={<div className="lattice-fallback">Building the simulated lattice…</div>}>
+                <CrystalLattice
+                  nodes={simNodes}
+                  zones={simZones}
+                  totem={totem}
+                  selected={selected}
+                  onSelect={setSelected}
+                  layer={layer}
+                  pingedId={null}
+                  pingAt={null}
+                  resetView={resetView}
+                />
+              </Suspense>
               <span className="canvas-hint">
                 {active
                   ? "Drag to look around · tap the sphere again or press Esc to go back"

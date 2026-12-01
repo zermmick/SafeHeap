@@ -3,9 +3,7 @@ import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
 import { Billboard, ContactShadows, Edges, Html, OrbitControls, RoundedBox, Text } from "@react-three/drei";
 import * as THREE from "three";
 import type { SphereNode, TotemCommand, Zone } from "../data";
-
-export type Layer = "all" | "surface" | "mid" | "bottom";
-export type NodeState = "unknown" | "stable" | "risk" | "critical" | "drying";
+import { nodeLayer, nodeState, nodeWord, type Layer } from "../lattice";
 
 const SOLID = {
   green: "#2b6a4f",
@@ -20,18 +18,6 @@ const OVERVIEW_POSITION = new THREE.Vector3(6.9, 5.1, 8.0);
 const OVERVIEW_TARGET = new THREE.Vector3(0.35, 1.45, 0);
 /** How close the camera parks to an inspected sphere, in scene units. */
 const FOCUS_DISTANCE = 4.3;
-
-export function nodeLayer(node: SphereNode): Exclude<Layer, "all"> {
-  if (node.layer === "SURFACE") return "surface";
-  if (node.layer === "MID") return "mid";
-  return "bottom";
-}
-
-export function nodeLayerLabel(node: SphereNode): string {
-  if (node.layer === "SURFACE") return "TOP";
-  if (node.layer === "MID") return "MIDDLE";
-  return "BOTTOM";
-}
 
 /**
  * Brick courses: alternate depth layers sit half a cell to the side of the one
@@ -54,14 +40,6 @@ function brickCourses(nodes: SphereNode[]): SphereNode[] {
   });
 }
 
-export function nodeState(node: SphereNode): NodeState {
-  if (node.riskLevel === "UNKNOWN") return "unknown";
-  if (node.riskLevel === "CRITICAL") return node.raked ? "drying" : "critical";
-  if (node.riskLevel === "RISK") return node.raked ? "drying" : "risk";
-  if (node.riskLevel === "NORMAL") return "stable";
-  return "unknown";
-}
-
 export function nodeColor(node: SphereNode): string {
   const state = nodeState(node);
   if (state === "stable") return SOLID.green;
@@ -69,20 +47,6 @@ export function nodeColor(node: SphereNode): string {
   if (state === "drying") return node.riskLevel === "CRITICAL" ? SOLID.red : SOLID.yellow;
   if (state === "critical") return SOLID.red;
   return SOLID.orange;
-}
-
-export function nodeWord(node: SphereNode): string {
-  const state = nodeState(node);
-  if (node.simulated) {
-    if (state === "stable") return "Demo sample";
-    if (state === "drying") return "Demo rake recorded";
-    return state === "critical" ? "Demo critical" : "Demo watch";
-  }
-  if (state === "stable") return "Within prototype band";
-  if (state === "unknown") return "Awaiting moisture";
-  if (state === "drying") return "Raked · drying";
-  if (state === "critical") return "Prototype critical line";
-  return "Prototype watch line";
 }
 
 /** Only a short, stationary press counts as a tap, so orbiting never selects. */

@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import CrystalLattice, { nodeLayer, nodeLayerLabel, nodeState, type Layer } from "./CrystalLattice";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { nodeLayer, nodeLayerLabel, nodeState, type Layer } from "../lattice";
 import DemoPanel from "./DemoPanel";
 import type { DemoAction } from "../api";
 import type { SphereNode, TotemCommand, Zone } from "../data";
+
+// The totem view opens after the data arrives, so the 3D scene can load on
+// demand without slowing the first paint of the yard.
+const CrystalLattice = lazy(() => import("./CrystalLattice"));
 
 export interface PingFlash {
   id: string;
@@ -165,16 +169,18 @@ export default function WorkerView({
       </div>
 
       <div className="worker-canvas">
-        <CrystalLattice
-          nodes={nodes}
-          zones={zones}
-          totem={totem}
-          selected={selected}
-          onSelect={onSelect}
-          layer={layer}
-          pingedId={ping?.id ?? null}
-          pingAt={ping?.at ?? null}
-        />
+        <Suspense fallback={<div className="lattice-fallback">Loading the totem view…</div>}>
+          <CrystalLattice
+            nodes={nodes}
+            zones={zones}
+            totem={totem}
+            selected={selected}
+            onSelect={onSelect}
+            layer={layer}
+            pingedId={ping?.id ?? null}
+            pingAt={ping?.at ?? null}
+          />
+        </Suspense>
         <div className="worker-layers" role="group" aria-label="Depth layer">
           {LAYERS.map((item) => (
             <button

@@ -1,5 +1,6 @@
 import {
   readingsCsv,
+  recoveryCsv,
   thresholds,
   type BatchMeta,
   type Mode,
@@ -51,18 +52,29 @@ export default function ExporterView({
   );
   const { targetLow, targetHigh } = thresholds(mode);
   const storedReadings = history?.series.reduce((sum, series) => sum + series.points.length, 0) ?? 0;
+  const digest = storedReadings > 0 ? history?.digest ?? null : null;
+  const recovered = nodes.filter((node) => node.collectedAtMs != null);
 
-  function handleExport() {
-    if (!history || storedReadings === 0) return;
-    const blob = new Blob([readingsCsv(history)], { type: "text/csv;charset=utf-8" });
+  function download(name: string, text: string) {
+    const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${batch.id}-readings.csv`;
+    link.download = name;
     document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function handleExport() {
+    if (!history || storedReadings === 0) return;
+    download(`${batch.id}-readings.csv`, readingsCsv(history));
+  }
+
+  function handleRecoveryExport() {
+    if (!recovered.length) return;
+    download(`${batch.id}-recovery.csv`, recoveryCsv(batch.id, zones, nodes));
   }
 
   return (
@@ -80,6 +92,9 @@ export default function ExporterView({
         <div className="head-actions">
           <button className="btn btn-ghost" onClick={handleExport} disabled={storedReadings === 0}>
             Export readings CSV
+          </button>
+          <button className="btn btn-ghost" onClick={handleRecoveryExport} disabled={recovered.length === 0}>
+            Export recovery CSV
           </button>
           <button className="btn btn-primary" onClick={onOpenCertificate}>
             Open process record
@@ -113,8 +128,8 @@ export default function ExporterView({
         </article>
         <article className={`kpi ${red ? "alert" : ""}`}>
           <span>Process record</span>
-          <strong className="kpi-word">Preview only</strong>
-          <em>{measured.length ? "Still unsigned" : "Waiting for sensor data"}</em>
+          <strong className="kpi-word">{digest ? "Digest ready" : "Preview only"}</strong>
+          <em>{digest ? "SHA-256 of the stored rows" : measured.length ? "Still unsigned" : "Waiting for sensor data"}</em>
         </article>
       </div>
 
@@ -149,9 +164,13 @@ export default function ExporterView({
             <div><dt>Reported edge risk index</dt><dd>{risk == null ? "—" : `${risk} / 100`}</dd></div>
           </dl>
           <div className="hash-box">
-            <span>Prototype reference hash</span>
-            <code>{batch.hash}</code>
-            <small>No gateway signature or verification is implemented yet.</small>
+            <span>Readings digest · SHA-256</span>
+            <code>{digest ?? "No stored readings yet"}</code>
+            <small>
+              {digest
+                ? `Hash of the ${storedReadings} stored reading${storedReadings === 1 ? "" : "s"} behind this export. No gateway signature is attached.`
+                : "The digest appears once the hub has stored at least one report."}
+            </small>
           </div>
           <p className="fineprint">
             This preview uses prototype data. It is not a signed process record or a laboratory aflatoxin test.

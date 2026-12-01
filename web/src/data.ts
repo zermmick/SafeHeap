@@ -236,6 +236,8 @@ export interface ReadingSeries {
 export interface ReadingHistory {
   batchId: string;
   series: ReadingSeries[];
+  /** SHA-256 over exactly these rows, in wire order. Not a signature. */
+  digest: string;
 }
 
 function csvCell(value: string | number | null): string {
@@ -262,6 +264,29 @@ export function readingsCsv(history: ReadingHistory): string {
         point.riskLevel,
       ]);
     }
+  }
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+/** The recorded recovery events as CSV: one row per sphere with a collection time. */
+export function recoveryCsv(batchId: string, zones: Zone[], nodes: SphereNode[]): string {
+  const rows: Array<Array<string | number | null>> = [
+    ["batch_id", "sphere", "zone", "hardware_id", "collected_at", "source", "status"],
+  ];
+  const recovered = nodes
+    .filter((node): node is SphereNode & { collectedAtMs: number } => node.collectedAtMs != null)
+    .sort((left, right) => left.collectedAtMs - right.collectedAtMs);
+  for (const node of recovered) {
+    const zone = zones.find((item) => item.id === node.zone);
+    rows.push([
+      batchId,
+      node.id,
+      zone?.name ?? node.zone,
+      node.deviceId ?? node.telemetry?.hardwareId ?? null,
+      new Date(node.collectedAtMs).toISOString(),
+      node.collectionSource,
+      node.collected ? "collected" : "recorded",
+    ]);
   }
   return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

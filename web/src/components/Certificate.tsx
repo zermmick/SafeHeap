@@ -7,10 +7,11 @@ interface Props {
   nodes: SphereNode[];
   mode: Mode;
   risk: number | null;
+  digest: string | null;
   onClose: () => void;
 }
 
-export default function Certificate({ batch, zones, nodes, mode, risk, onClose }: Props) {
+export default function Certificate({ batch, zones, nodes, mode, risk, digest, onClose }: Props) {
   const reportedNodes = nodes.filter((node) => node.detected && node.telemetry);
   const measured = reportedNodes
     .map((node) => node.telemetry?.moistureWetBasisPct)
@@ -19,6 +20,7 @@ export default function Certificate({ batch, zones, nodes, mode, risk, onClose }
   const wettest = measured.length ? Math.max(...measured) : null;
   const red = reportedNodes.some((node) => node.riskLevel === "CRITICAL");
   const { targetLow, targetHigh } = thresholds(mode);
+  const recordDigest = reportedNodes.length ? digest : null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -96,9 +98,13 @@ export default function Certificate({ batch, zones, nodes, mode, risk, onClose }
 
           <div className="cert-foot">
             <div>
-              <span>Prototype reference</span>
-              <code>{batch.hash}</code>
-              <small>No gateway signature or cryptographic verification is attached.</small>
+              <span>Readings digest · SHA-256</span>
+              <code>{recordDigest ?? "No stored readings"}</code>
+              <small>
+                {recordDigest
+                  ? "Hash of the stored rows in this record. No gateway signature is attached."
+                  : "The digest appears once the hub has stored a report."}
+              </small>
             </div>
             <div>
               <span>Calibration</span>
@@ -108,7 +114,13 @@ export default function Certificate({ batch, zones, nodes, mode, risk, onClose }
           </div>
 
           <div className="cert-status draft">
-            <b>{red ? "PREVIEW ONLY — reported reading crosses action line" : "PREVIEW ONLY — not signed or issued"}</b>
+            <b>
+              {recordDigest
+                ? "UNSIGNED RECORD — readings digest attached"
+                : red
+                  ? "PREVIEW ONLY — reported reading crosses action line"
+                  : "PREVIEW ONLY — not signed or issued"}
+            </b>
             <span>
               {reportedNodes.length
                 ? `${reportedNodes.length} sphere positions have reported. A verified gateway signature and calibrated readings are still required.`

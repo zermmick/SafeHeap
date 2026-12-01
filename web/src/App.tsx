@@ -47,7 +47,8 @@ function initialTab(): Tab {
 export default function App() {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [mode, setMode] = useState<Mode>("copra");
-  const [frame, setFrame] = useState(72);
+  // The record's illustrative curve is shown at its third-day marker.
+  const frame = 72;
   const [selected, setSelected] = useState("");
   const [certOpen, setCertOpen] = useState(false);
   const [data, setData] = useState<BatchResponse | null>(null);
@@ -492,11 +493,9 @@ export default function App() {
                 history={history}
                 updatedAt={updatedAt}
                 mode={mode}
-                frame={frame}
                 risk={data.risk}
                 selected={selected}
                 onSelect={setSelected}
-                onFrame={setFrame}
                 onOpenExporter={() => setTab("exporter")}
                 onDemo={handleDemo}
                 demoBusy={demoBusy}
@@ -551,6 +550,7 @@ export default function App() {
           nodes={data.nodes}
           mode={mode}
           risk={data.risk}
+          digest={history?.digest ?? null}
           onClose={() => setCertOpen(false)}
         />
       )}
