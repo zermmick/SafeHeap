@@ -58,6 +58,9 @@ export default function App() {
   const knownBatchIds = useRef<Set<string>>(new Set());
   const seeded = useRef(false);
   const [storage, setStorage] = useState<"mongodb" | "local-json" | "unavailable" | "unknown">("unknown");
+  // The API decides whether demo actions exist at all. Hide the controls when
+  // they do not, so a production visitor never clicks a button that 404s.
+  const [demoEnabled, setDemoEnabled] = useState(true);
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -138,6 +141,7 @@ export default function App() {
       setWakeSeconds(0);
       setData(next);
       setStorage(status.storage);
+      setDemoEnabled(status.demoMutationsEnabled !== false);
       setUpdatedAt(Date.now());
       setLoadState("ready");
       // The crop mode belongs to the batch, so the header follows the record.
@@ -237,7 +241,10 @@ export default function App() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       health()
-        .then((status) => setStorage(status.storage))
+        .then((status) => {
+          setStorage(status.storage);
+          setDemoEnabled(status.demoMutationsEnabled !== false);
+        })
         .catch(() => setStorage("unavailable"));
     }, 30_000);
     return () => window.clearInterval(timer);
@@ -494,6 +501,7 @@ export default function App() {
                 mesh={data.mesh}
                 history={history}
                 updatedAt={updatedAt}
+                demoEnabled={demoEnabled}
                 mode={mode}
                 risk={data.risk}
                 selected={selected}
@@ -518,6 +526,7 @@ export default function App() {
                 onPing={handlePing}
                 onDemo={handleDemo}
                 demoBusy={demoBusy}
+                demoEnabled={demoEnabled}
                 ping={ping}
               />
             )}

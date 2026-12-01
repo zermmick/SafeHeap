@@ -24,6 +24,7 @@ interface Props {
   onPing: (id: string) => void;
   onDemo: (action: DemoAction) => void;
   demoBusy: boolean;
+  demoEnabled: boolean;
   ping: PingFlash | null;
 }
 
@@ -83,6 +84,7 @@ export default function WorkerView({
   onPing,
   onDemo,
   demoBusy,
+  demoEnabled,
   ping,
 }: Props) {
   const [layer, setLayer] = useState<Layer>("all");
@@ -91,7 +93,11 @@ export default function WorkerView({
   // Keep the cleared selection distinct from "nothing chosen yet". Falling back
   // to the first sphere used to re-select it, so the camera could never pull out.
   const active = selected ? nodes.find((item) => item.id === selected) ?? null : null;
-  const node = active ?? nodes[0];
+  // Open on a sphere that is actually reporting, not the first lattice slot:
+  // an unchecked slot used to make the kiosk screen read "waiting" during a
+  // demo even when other spheres had data.
+  const firstAlert = nodes.find((item) => totem.activeAlertNodes.includes(item.id));
+  const node = active ?? firstAlert ?? nodes.find((item) => item.detected) ?? nodes[0];
   const status = nodeState(node);
   const needsAction = status === "risk" || status === "critical";
   const alertCount = totem.activeAlertNodes.length;
@@ -214,29 +220,37 @@ export default function WorkerView({
           <button
             className="worker-action primary"
             onClick={() => onRake(node.id)}
-            disabled={!active || !needsAction || demoBusy}
+            disabled={!demoEnabled || !active || !needsAction || demoBusy}
           >
             <RakeIcon />
             <span>{node.raked ? "Raked — drying" : "Record raking"}</span>
           </button>
-          <button className="worker-action secondary" onClick={() => onPing(node.id)} disabled={!active}>
+          <button
+            className="worker-action secondary"
+            onClick={() => onPing(node.id)}
+            disabled={!demoEnabled || !active}
+          >
             <BellIcon />
             <span>Find ball (buzzer / LED)</span>
           </button>
           <div className="worker-foot">
             <p className="worker-hint">
-              {ping && ping.id === node.id
-                ? ping.simulated
-                  ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
-                  : `Buzzer and LED on ${node.id} are active`
-                : needsAction
-                  ? "This button records that you turned this heap; it does not activate hardware."
-                  : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
+              {!demoEnabled
+                ? "Hardware commands are switched off on this deployment; the totem still shows the stored readings."
+                : ping && ping.id === node.id
+                  ? ping.simulated
+                    ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
+                    : `Buzzer and LED on ${node.id} are active`
+                  : needsAction
+                    ? "This button records that you turned this heap; it does not activate hardware."
+                    : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
             </p>
-            <button className="worker-demo" onClick={() => setDrawer(true)}>
-              <GearIcon />
-              Demo controls
-            </button>
+            {demoEnabled && (
+              <button className="worker-demo" onClick={() => setDrawer(true)}>
+                <GearIcon />
+                Demo controls
+              </button>
+            )}
           </div>
         </div>
       </div>

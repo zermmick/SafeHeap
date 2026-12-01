@@ -37,6 +37,7 @@ interface Props {
   mesh: MeshGeometry;
   history: ReadingHistory | null;
   updatedAt: number | null;
+  demoEnabled: boolean;
   mode: Mode;
   risk: number | null;
   selected: string;
@@ -115,6 +116,7 @@ export default function YardView({
   mesh,
   history,
   updatedAt,
+  demoEnabled,
   mode,
   risk,
   selected,
@@ -130,6 +132,15 @@ export default function YardView({
   const [layer, setLayer] = useState<Layer>("all");
   const reported = nodes.filter((n) => n.detected).length;
   const moistureReported = nodes.filter((n) => n.detected && n.telemetry?.moistureWetBasisPct != null).length;
+  // The one number a judge should read first: the wettest position actually
+  // reporting, not an average that hides the pocket.
+  const wettest = nodes.reduce<SphereNode | null>((best, node) => {
+    const value = node.telemetry?.moistureWetBasisPct;
+    if (!node.detected || value == null) return best;
+    const bestValue = best?.telemetry?.moistureWetBasisPct;
+    return bestValue == null || value > bestValue ? node : best;
+  }, null);
+  const wettestValue = wettest?.telemetry?.moistureWetBasisPct ?? null;
   const simulatedCount = nodes.filter((n) => n.simulated).length;
   const waitingForHardware = reported === 0 && simulatedCount === 0;
   const waitingForMoisture = moistureReported === 0 && simulatedCount === 0;
@@ -238,7 +249,14 @@ export default function YardView({
           ) : (
             <span className="batch-chip">{batch.id}</span>
           )}
-          <span className="muted">{collection.detected} reported · {collection.collected} collected · {collection.left} uncollected</span>
+          <span className="muted">
+            {collection.detected} reported
+            {wettestValue != null && wettest
+              ? ` · wettest ${wettestValue.toFixed(1)}% wb in ${wettest.id}`
+              : ""}
+            {" · "}
+            {collection.collected} collected · {collection.left} uncollected
+          </span>
         </div>
       </div>
 
@@ -525,6 +543,7 @@ export default function YardView({
             collection={collection}
             nodes={nodes}
             busy={collectBusy}
+            demoEnabled={demoEnabled}
             onCollect={onCollect}
             onDemoCollect={onDemoCollect}
             onReset={onResetCollection}
@@ -534,10 +553,19 @@ export default function YardView({
         <div className="yard-lower">
           <section className="panel controls" aria-label="Demo controls">
             <h2>Demo controls</h2>
-            <p className="fineprint">
-              Dashboard totem preview: <b>{totem.color}</b> · re-alert setting {totem.realertSecs}s
-            </p>
-            <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
+            {demoEnabled ? (
+              <>
+                <p className="fineprint">
+                  Dashboard totem preview: <b>{totem.color}</b> · re-alert setting {totem.realertSecs}s
+                </p>
+                <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
+              </>
+            ) : (
+              <p className="fineprint">
+                Demo actions are switched off on this deployment, so the buttons are hidden rather than failing. The
+                yard still shows every reading the API has stored.
+              </p>
+            )}
           </section>
 
           <section className="panel gateway" aria-label="Gateway status">

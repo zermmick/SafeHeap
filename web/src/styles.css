@@ -443,6 +443,11 @@ main {
   align-items: flex-end;
   gap: 8px;
   flex: none;
+  max-width: 46ch;
+}
+
+.head-meta .muted {
+  text-align: right;
 }
 
 .head-actions {
