@@ -1325,6 +1325,7 @@ main {
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--rule-soft);
+  max-width: none;
 }
 
 /* Demo controls */
@@ -3702,21 +3703,39 @@ td small {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .yard-layout--yard {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .yard-layout--yard > .zone-panel {
+    grid-column: 1 / -1;
+  }
+
+  .yard-layout--yard > .side,
+  .yard-layout--yard > .yard-lower {
+    display: contents;
+  }
+
+  .yard-layout--yard .risk-panel {
+    grid-area: 2 / 1;
+  }
+
+  .yard-layout--yard .gateway {
+    grid-area: 2 / 2;
+  }
+
+  .yard-layout--yard .recovery-panel {
+    grid-area: 3 / 1;
+  }
+
+  .yard-layout--yard .controls {
+    grid-area: 3 / 2;
+  }
+
   .side {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: start;
-  }
-
-  .sim-controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 20px;
-    align-items: start;
-  }
-
-  .sim-controls > .panel:last-child {
-    grid-column: 1 / -1;
   }
 
   .hw-layout {
@@ -3732,6 +3751,27 @@ td small {
   .side {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
+  }
+
+  .yard-layout--yard {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .yard-layout--yard > .side {
+    display: flex;
+  }
+
+  .yard-layout--yard > .yard-lower {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .yard-layout--yard .risk-panel,
+  .yard-layout--yard .gateway,
+  .yard-layout--yard .recovery-panel,
+  .yard-layout--yard .controls {
+    grid-area: auto;
   }
 
   .section-head {
