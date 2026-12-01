@@ -24,13 +24,13 @@ import CustomerSetupPage from "./components/CustomerSetupPage";
 type Tab = "yard" | "worker" | "exporter" | "hardware" | "simulation" | "method";
 type LoadState = "loading" | "ready" | "waking" | "error";
 
-const TABS: Array<{ id: Tab; label: string }> = [
-  { id: "yard", label: "Yard monitor" },
-  { id: "worker", label: "Worker tab" },
-  { id: "exporter", label: "Exporter portal" },
-  { id: "hardware", label: "Hardware" },
-  { id: "simulation", label: "Simulation" },
-  { id: "method", label: "How it works" },
+// Three screens carry the demo: the live yard, registering hardware, and the
+// printed record. The kiosk is a button, and Simulation/Method live in the
+// footer, so neither competes with the yard for a judge's first click.
+const PRIMARY_TABS: Array<{ id: Tab; label: string }> = [
+  { id: "yard", label: "Live yard" },
+  { id: "hardware", label: "Register hardware" },
+  { id: "exporter", label: "Record" },
 ];
 
 const POLL_MS = 4000;
@@ -376,7 +376,7 @@ export default function App() {
           </button>
 
           <nav className="tabs" aria-label="Prototype views">
-            {TABS.map((t) => (
+            {PRIMARY_TABS.map((t) => (
               <button
                 key={t.id}
                 className={tab === t.id ? "tab active" : "tab"}
@@ -386,6 +386,9 @@ export default function App() {
                 {t.label}
               </button>
             ))}
+            <button className="tab kiosk-tab" onClick={() => setTab("worker")}>
+              Kiosk <span aria-hidden="true">↗</span>
+            </button>
           </nav>
 
           <div className="top-actions">
@@ -528,6 +531,7 @@ export default function App() {
                 demoBusy={demoBusy}
                 demoEnabled={demoEnabled}
                 ping={ping}
+                onExit={() => setTab("yard")}
               />
             )}
             {tab === "exporter" && (
@@ -551,6 +555,14 @@ export default function App() {
 
       <footer className="footer">
         <span>SafeHeap prototype · Pollachi pilot</span>
+        <span className="footer-links">
+          <button className="footer-link" onClick={() => setTab("simulation")}>
+            Simulation
+          </button>
+          <button className="footer-link" onClick={() => setTab("method")}>
+            How it works
+          </button>
+        </span>
         <span>Rust API + TypeScript UI · process record, not a laboratory aflatoxin test</span>
       </footer>
 

@@ -5,6 +5,7 @@ import {
   collectCustomerSphere,
   createCustomerBatch,
   deployCustomerSphere,
+  enrollCustomerGateway,
   fetchCurrentUser,
   fetchCustomerBatch,
   listCustomerBatches,
@@ -80,6 +81,10 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
   const [detail, setDetail] = useState<CustomerBatchDetail | null>(null);
   const [gateways, setGateways] = useState<CustomerGateway[]>([]);
   const [onlineWindowSeconds, setOnlineWindowSeconds] = useState(300);
+  const [hubId, setHubId] = useState("");
+  const [hubBusy, setHubBusy] = useState(false);
+  const [issued, setIssued] = useState<{ hubId: string; credential: string } | null>(null);
+  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -388,6 +393,40 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
     }
   }
 
+  async function handleEnrollHub() {
+    const id = hubId.trim().toUpperCase();
+    if (!id) {
+      setError("Enter a hub ID first.");
+      return;
+    }
+    setHubBusy(true);
+    setError("");
+    try {
+      const result = await enrollCustomerGateway(id, tenantId);
+      setIssued({ hubId: result.gateway.hubId, credential: result.credential });
+      setHubId("");
+      setCopied(false);
+      const hubs = await listCustomerGateways(tenantId);
+      setGateways(hubs.gateways);
+      setOnlineWindowSeconds(hubs.onlineWindowSeconds);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create the hub credential");
+    } finally {
+      setHubBusy(false);
+    }
+  }
+
+  async function copyHubCredential() {
+    if (!issued) return;
+    try {
+      await navigator.clipboard.writeText(issued.credential);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError("Could not copy the token; select it and copy it by hand.");
+    }
+  }
+
   async function handleLogout() {
     setBusy(true);
     setError("");
@@ -693,15 +732,56 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                 <div>
                   <h2>Hubs</h2>
                   <p>
-                    Enrolled by a SafeHeap administrator. Online means a heartbeat inside the API&apos;s{" "}
-                    {onlineWindowSeconds}-second window.
+                    Create a hub credential, paste it into the hub once, then watch its heartbeat. Online means a
+                    heartbeat inside the API&apos;s {onlineWindowSeconds}-second window.
                   </p>
                 </div>
                 <span className="hw-count">{gateways.length}</span>
               </div>
-              {!user ? (
-                <p className="hw-empty">Sign in to see the hubs enrolled for this customer.</p>
-              ) : gateways.length === 0 ? (
+              <form
+                className="scan-form hub-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleEnrollHub();
+                }}
+              >
+                <label htmlFor="hub-id">Create a hub credential</label>
+                <div className="scan-row">
+                  <input
+                    id="hub-id"
+                    value={hubId}
+                    onChange={(event) => setHubId(event.target.value)}
+                    placeholder="Hub ID, e.g. FARM-A-HUB-01"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button className="btn btn-primary" type="submit" disabled={hubBusy || !canManage}>
+                    {hubBusy ? "Creating…" : "Create hub"}
+                  </button>
+                </div>
+              </form>
+              {issued && (
+                <div className="hub-credential" role="status">
+                  <p>
+                    <b>{issued.hubId}</b> is enrolled. Copy the token now — it is stored hashed and cannot be shown
+                    again.
+                  </p>
+                  <code>{issued.credential}</code>
+                  <div className="hub-credential-actions">
+                    <button className="btn btn-ghost" onClick={() => void copyHubCredential()}>
+                      {copied ? "Copied" : "Copy token"}
+                    </button>
+                    <button className="btn btn-ghost" onClick={() => setIssued(null)}>
+                      Dismiss
+                    </button>
+                  </div>
+                  <p className="fineprint">
+                    Send readings to <code>POST /api/ingest</code> with the <code>x-safeheap-gateway-token</code>{" "}
+                    header, or a heartbeat to <code>POST /api/gateway/heartbeat</code>.
+                  </p>
+                </div>
+              )}
+              {gateways.length === 0 ? (
                 <p className="hw-empty">No hubs are enrolled for this customer yet.</p>
               ) : (
                 <div className="table-wrap">

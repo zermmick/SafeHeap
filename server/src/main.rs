@@ -3583,6 +3583,50 @@ async fn gateway_heartbeat(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateCustomerGatewayRequest {
+    hub_id: String,
+}
+
+/// Enroll a hub for the caller's own workspace and return its credential once.
+/// A tenant can only create hubs for itself: the tenant ID comes from the
+/// session/open workspace, never from the request body. The store keeps only
+/// the token hash, so this response is the one chance to copy the token.
+async fn create_customer_gateway(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateCustomerGatewayRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let context = state.customer_write_context(&headers).await?;
+    let hub_id = customer_text(&body.hub_id, 128)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "hubId must be a stable simple ID"))?;
+    let credential = random_token();
+    let gateway = CustomerGatewayRecord {
+        id: hub_id.clone(),
+        tenant_id: context.tenant_id().clone(),
+        hub_id,
+        token_hash: hash_token(&credential),
+        status: GatewayStatus::Active,
+        created_at_ms: heap::now_ms(),
+        revoked_at_ms: None,
+        last_seen_at_ms: None,
+        firmware_version: None,
+        queue_depth: None,
+    };
+    state
+        .customer_store()
+        .enroll_customer_gateway(context.tenant_id(), &gateway)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "gateway": customer_gateway_view(&gateway),
+            "credential": credential
+        })),
+    ))
+}
+
 async fn list_customer_gateways(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6417,6 +6461,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_out_visitors_enroll_a_hub_in_the_open_workspace() {
+        let mut state = test_state(true, None, None);
+        state.allowed_origins = vec!["https://app.example.test".to_string()];
+        let app = Router::new().nest("/api", api_router(state));
+        let headers = same_origin_headers("https://app.example.test");
+
+        let created = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/gateways",
+            headers.clone(),
+            json!({ "hubId": "OPEN-HUB-01" }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = response_json(created).await;
+        assert_eq!(body["gateway"]["hubId"], "OPEN-HUB-01");
+        assert!(
+            body["gateway"].get("tokenHash").is_none(),
+            "the stored hash must never leave the server"
+        );
+        let credential = body["credential"]
+            .as_str()
+            .expect("the plaintext credential is returned once")
+            .to_string();
+
+        // The issued token is a working hub credential.
+        let heartbeat = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/gateway/heartbeat",
+            gateway_headers(&credential),
+            json!({ "hubId": "OPEN-HUB-01" }),
+        )
+        .await;
+        assert_eq!(heartbeat.status(), StatusCode::OK);
+
+        // The same hub ID cannot be enrolled twice in the workspace.
+        let duplicate = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/gateways",
+            headers,
+            json!({ "hubId": "OPEN-HUB-01" }),
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn signed_out_writes_stay_in_the_open_workspace() {
         let mut state = test_state(true, None, None);
         state.allowed_origins = vec!["https://app.example.test".to_string()];
@@ -7366,7 +7460,10 @@ fn api_router(state: AppState) -> Router {
         .route("/batches/{id}/readings", get(get_batch_readings))
         .route("/ingest", post(ingest))
         .route("/gateway/heartbeat", post(gateway_heartbeat))
-        .route("/customer/gateways", get(list_customer_gateways))
+        .route(
+            "/customer/gateways",
+            get(list_customer_gateways).post(create_customer_gateway),
+        )
         .route(
             "/customer/batches",
             get(list_customer_batches).post(create_customer_batch),

@@ -4340,3 +4340,66 @@ td small {
     padding: 0;
   }
 }
+
+/* Header: three demo screens plus a kiosk button, no tab for the sandbox. */
+.kiosk-tab {
+  margin-left: auto;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+}
+
+.kiosk-tab:hover {
+  background: var(--surface-2);
+}
+
+.footer-links {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.footer-link {
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.footer-link:hover {
+  color: var(--ink);
+}
+
+/* Hubs: the credential is shown once, so it gets room to be copied. */
+.hub-form {
+  margin: 12px 0;
+}
+
+.hub-credential {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+}
+
+.hub-credential > p {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.hub-credential > code {
+  display: block;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.hub-credential-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+}
