@@ -107,6 +107,9 @@ Content-Type: application/json
   the customer pages or `POST /api/customer/batches/{id}/spheres` first.
 - Retries are safe. Readings are keyed by batch, device, boot ID and sequence, so
   a re-sent packet is counted as a duplicate instead of stored twice.
+- A reference ESP32 ball sketch that posts this payload every 5 s lives in
+  `firmware/safeheap_ball/`; it reports temperature/humidity only, sends
+  `riskLevel: "UNKNOWN"`, and is not a production hub.
 - The full v2 payload is in `shared/sample-ingest-v2.json`; the server validates
   it, and derived moisture or risk values require `calibrationId` and
   `calculationVersion`. Sensor fields accept both the camelCase names

@@ -204,7 +204,9 @@ export default function App() {
     }
     const controller = new AbortController();
     const load = () => {
-      fetchReadingHistory(batchId, 40, controller.signal)
+      // Ask for the full stored window: a 5-second demo ball fills 200 points
+      // in about 16 minutes, and the sparkline/CSV should show all of them.
+      fetchReadingHistory(batchId, 200, controller.signal)
         .then(setHistory)
         .catch(() => {
           // The batch poll already reports a dead API; missing history must

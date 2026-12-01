@@ -2750,10 +2750,14 @@ async fn ingest(
         state.mongo.as_ref()
     };
 
+    // A hub without a synced clock sends 0. Storing that would place the
+    // reading in 1970 and push it out of the newest-rows window, so fall back to
+    // server receipt time instead of trusting a meaningless timestamp.
     let received_at_ms = payload
         .gateway
         .as_ref()
         .map(|gateway| gateway.received_at_epoch_ms)
+        .filter(|received| *received > 0)
         .unwrap_or_else(heap::now_ms);
     tracing::info!(
         batch_id = %payload.batch_id,
@@ -6982,6 +6986,29 @@ mod tests {
         assert_eq!(body["batchId"], BATCH_ID);
         assert_eq!(body["accepted"], 1);
         assert_eq!(body["rejected"], 0);
+    }
+
+    #[tokio::test]
+    async fn demo_ingest_uses_server_time_when_the_hub_clock_is_unsynced() {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let app = Router::new().nest("/api", api_router(state.clone()));
+        let mut value: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        value["gateway"]["receivedAtEpochMs"] = json!(0);
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            value,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let runtime = state.heap().unwrap();
+        let reading = runtime.readings.get("A1-1").expect("reading stored");
+        assert!(
+            reading.at_ms > 1_700_000_000_000,
+            "a zero hub clock must fall back to server time"
+        );
     }
 
     #[tokio::test]
