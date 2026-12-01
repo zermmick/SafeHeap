@@ -1940,11 +1940,14 @@ async fn get_batch_readings(
                 })?,
             None => {
                 let runtime = state.heap()?;
+                // The local fallback keeps a bounded ring of received rows, so
+                // the trend and the CSV match what this process accepted rather
+                // than only the newest value per sphere.
                 runtime
-                    .readings
+                    .history
                     .iter()
-                    .map(|(slot, reading)| data::HistoryReading {
-                        node_id: slot.clone(),
+                    .map(|reading| data::HistoryReading {
+                        node_id: reading.id.clone(),
                         device_id: reading.device_id.clone(),
                         seq: reading.seq,
                         received_at_ms: reading.at_ms,
@@ -2763,6 +2766,7 @@ async fn ingest(
     let mut accepted = 0usize;
     let mut duplicates = 0usize;
     let mut unmapped = 0usize;
+    let mut rejected = 0usize;
     let mut stored = 0usize;
     let mut accepted_snapshots = Vec::new();
     let mut accepted_reports: HashMap<String, i64> = HashMap::new();
@@ -2832,20 +2836,20 @@ async fn ingest(
 
         if !inserted {
             duplicates += 1;
-        } else {
+        } else if is_customer {
             accepted += 1;
-            if is_customer {
-                note_reported_device(
-                    &mut accepted_reports,
-                    device_id,
-                    report_time(&telemetry, received_at_ms),
-                );
-                stored += 1;
-            } else if heap::node_exists(position_id) {
-                accepted_snapshots.push((snapshot.seq, position_id.to_string(), telemetry));
-            } else {
-                unmapped += 1;
-            }
+            note_reported_device(
+                &mut accepted_reports,
+                device_id,
+                report_time(&telemetry, received_at_ms),
+            );
+            stored += 1;
+        } else if heap::node_exists(position_id) {
+            // A demo report is only accepted once the heap store takes it; an
+            // out-of-order sequence must not be reported as accepted.
+            accepted_snapshots.push((snapshot.seq, position_id.to_string(), telemetry));
+        } else {
+            unmapped += 1;
         }
     }
 
@@ -2883,9 +2887,18 @@ async fn ingest(
                     received_at_ms,
                 ) {
                     stored += 1;
+                } else {
+                    rejected += 1;
+                    tracing::warn!(
+                        batch_id = %payload.batch_id,
+                        node_id = %position_id,
+                        seq,
+                        "rejected an out-of-order demo reading"
+                    );
                 }
             }
         }
+        accepted = stored;
         if stored > 0 || payload.gateway.is_some() {
             state.persist().await?;
         }
@@ -2899,7 +2912,7 @@ async fn ingest(
             "duplicates": duplicates,
             "stored": stored,
             "unmapped": unmapped,
-            "rejected": 0,
+            "rejected": rejected,
             "schemaVersion": payload.schema_version,
             "gateway": { "lastReceiptMs": received_at_ms }
         })),
@@ -3971,6 +3984,11 @@ mod tests {
                 .map(|gateway| gateway.received_at_epoch_ms),
             Some(1_764_057_600_000)
         );
+        // The fixture uses the hardware field names; both must survive parsing
+        // or a hub upload would look valid while silently dropping temperature.
+        let telemetry = &payload.snapshots[0].telemetry;
+        assert_eq!(telemetry.temperature_c, Some(34.8));
+        assert_eq!(telemetry.humidity_pct, Some(61.2));
     }
 
     #[test]
@@ -6963,6 +6981,41 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["batchId"], BATCH_ID);
         assert_eq!(body["accepted"], 1);
+        assert_eq!(body["rejected"], 0);
+    }
+
+    #[tokio::test]
+    async fn demo_ingest_counts_a_stale_sequence_as_rejected() {
+        let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
+        let app = Router::new().nest("/api", api_router(state));
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            serde_json::from_str(V2_FIXTURE).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response_json(response).await["accepted"], 1);
+
+        // Same boot, lower sequence: the store refuses it, so the response must
+        // not call it accepted. A hub that sees accepted would drop its queue.
+        let mut stale: Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        stale["snapshots"][0]["seq"] = json!(3);
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            shared_ingest_headers("gateway-secret"),
+            stale,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = response_json(response).await;
+        assert_eq!(body["accepted"], 0);
+        assert_eq!(body["stored"], 0);
+        assert_eq!(body["rejected"], 1);
     }
 
     #[tokio::test]

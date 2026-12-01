@@ -9,8 +9,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
-        // Sign-in returns through this page, so it stays in the build. The
-        // internal sample-ingest harness does not ship to visitors.
+        // Sign-in returns through this page, so it stays in the build.
         customerSetup: fileURLToPath(new URL("./customer-setup.html", import.meta.url)),
       },
     },

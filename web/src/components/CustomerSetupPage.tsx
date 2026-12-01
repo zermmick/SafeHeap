@@ -1118,9 +1118,6 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
           No batch count, grid, or sphere identity comes from the demo model. Customer records are scoped by the
           authenticated account on the Rust API. Hardware uploads use a separate gateway credential.
         </p>
-        <a className="btn btn-ghost" href="/sample-ingest.html">
-          Open the separate ingest test
-        </a>
       </footer>
     </main>
   );

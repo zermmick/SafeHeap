@@ -277,9 +277,19 @@ pub struct SensorTelemetry {
     pub hardware_id: Option<String>,
     #[serde(alias = "boot_id", alias = "bootId")]
     pub boot_id: Option<String>,
-    #[serde(alias = "sht4x_temp_c", alias = "temperature", alias = "temperature_c")]
+    #[serde(
+        alias = "sht4x_temp_c",
+        alias = "sht4xTempC",
+        alias = "temperature",
+        alias = "temperature_c"
+    )]
     pub temperature_c: Option<f64>,
-    #[serde(alias = "sht4x_rh_pct", alias = "rh_pct", alias = "humidity_pct")]
+    #[serde(
+        alias = "sht4x_rh_pct",
+        alias = "sht4xRhPct",
+        alias = "rh_pct",
+        alias = "humidity_pct"
+    )]
     pub humidity_pct: Option<f64>,
     #[serde(
         alias = "moisture",
@@ -375,6 +385,27 @@ pub struct LastReading {
     pub telemetry: SensorTelemetry,
 }
 
+/// One stored demo report, kept so the yard and the exporter can draw a trend
+/// without MongoDB. The durable store keeps every reading; this bounded ring is
+/// the local-json fallback, capped to the same window the readings API reads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredReading {
+    pub id: String,
+    pub device_id: Option<String>,
+    pub seq: u64,
+    pub at_ms: i64,
+    pub captured_at_ms: Option<i64>,
+    pub moisture: Option<f64>,
+    pub temperature: Option<f64>,
+    pub risk_level: Option<RiskLevel>,
+}
+
+/// Below the API's 4,000-row read window so a local snapshot stays small.
+pub const HISTORY_MAX_ROWS: usize = 2_000;
+/// At most this many points per sphere; the readings API clamps to 200.
+pub const HISTORY_PER_NODE: usize = 200;
+
 /// Latest hub upload metadata. Stored with the heap so the website can show
 /// receipt time and queue health without inventing a freshness threshold.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -414,6 +445,8 @@ pub struct HeapRuntime {
     pub moisture: HashMap<String, f64>,
     /// Latest reading received from the gateway, keyed by sphere id.
     pub readings: HashMap<String, LastReading>,
+    /// Bounded history of received demo readings, oldest first.
+    pub history: Vec<StoredReading>,
     /// Recovery events. Deliberately separate from `raked`.
     pub collected: HashMap<String, CollectionEvent>,
     pub gateway: GatewayState,
@@ -435,6 +468,7 @@ impl HeapRuntime {
         self.raked.retain(|id, _| known.contains(id));
         self.moisture.retain(|id, _| known.contains(id));
         self.readings.retain(|id, _| known.contains(id));
+        self.history.retain(|row| known.contains(&row.id));
         self.collected.retain(|id, _| known.contains(id));
     }
 }
@@ -713,13 +747,54 @@ pub fn record_reading_with(
             seq,
             at_ms: received_at_ms,
             captured_at_ms,
-            device_id,
+            device_id: device_id.clone(),
             boot_id,
             risk_level,
             telemetry,
         },
     );
+    push_history(
+        runtime,
+        StoredReading {
+            id: id.to_string(),
+            device_id,
+            seq,
+            at_ms: received_at_ms,
+            captured_at_ms,
+            moisture,
+            temperature,
+            risk_level,
+        },
+    );
     true
+}
+
+/// Append one report and keep the ring bounded: newest rows overall, and at
+/// most `HISTORY_PER_NODE` per sphere. Both caps are applied to the newest end
+/// so a long-running demo never drops the trend it is currently showing.
+fn push_history(runtime: &mut HeapRuntime, row: StoredReading) {
+    runtime.history.push(row);
+    if runtime.history.len() > HISTORY_MAX_ROWS {
+        let excess = runtime.history.len() - HISTORY_MAX_ROWS;
+        runtime.history.drain(..excess);
+    }
+    let id = runtime
+        .history
+        .last()
+        .map(|row| row.id.clone())
+        .unwrap_or_default();
+    let per_node = runtime.history.iter().filter(|row| row.id == id).count();
+    if per_node > HISTORY_PER_NODE {
+        let mut drop = per_node - HISTORY_PER_NODE;
+        runtime.history.retain(|row| {
+            if row.id == id && drop > 0 {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 pub fn collection_summary(nodes: &[SphereNode]) -> CollectionSummary {
@@ -1060,6 +1135,54 @@ mod tests {
         };
         assert!(!record_reading(&mut rt, "C2-1", 3, old_telemetry.clone()));
         assert!(!record_reading(&mut rt, "ZZ-9", 1, old_telemetry));
+    }
+
+    #[test]
+    fn accepted_readings_keep_a_bounded_trend() {
+        let mut rt = HeapRuntime::default();
+        for seq in 1..=3 {
+            let telemetry = SensorTelemetry {
+                moisture_wet_basis_pct: Some(14.0 - seq as f64 * 0.5),
+                ..SensorTelemetry::default()
+            };
+            assert!(record_reading_with(
+                &mut rt,
+                "C2-1",
+                seq,
+                telemetry,
+                seq as i64 * 1_000
+            ));
+        }
+        // A duplicate or out-of-order report must not add a chart point.
+        let stale = SensorTelemetry {
+            moisture_wet_basis_pct: Some(9.0),
+            ..SensorTelemetry::default()
+        };
+        assert!(!record_reading_with(&mut rt, "C2-1", 2, stale, 500));
+        assert_eq!(rt.history.len(), 3);
+        assert_eq!(rt.history[0].moisture, Some(13.5));
+        assert_eq!(rt.history[2].moisture, Some(12.5));
+        assert_eq!(rt.history[2].at_ms, 3_000);
+
+        // The per-sphere ring keeps the newest points, not the first ones.
+        for seq in 4..=(HISTORY_PER_NODE as u64 + 5) {
+            let telemetry = SensorTelemetry {
+                moisture_wet_basis_pct: Some(11.0),
+                ..SensorTelemetry::default()
+            };
+            assert!(record_reading_with(
+                &mut rt,
+                "C2-1",
+                seq,
+                telemetry,
+                seq as i64 * 1_000
+            ));
+        }
+        assert_eq!(rt.history.len(), HISTORY_PER_NODE);
+        assert_eq!(
+            rt.history.last().map(|row| row.seq),
+            Some(HISTORY_PER_NODE as u64 + 5)
+        );
     }
 
     #[test]

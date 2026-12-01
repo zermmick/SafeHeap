@@ -163,6 +163,8 @@ pub struct BatchResponse {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadingPoint {
+    /// The device sequence this report carried, so a reader can audit order.
+    pub seq: u64,
     pub at_ms: i64,
     pub captured_at_ms: Option<i64>,
     pub moisture_wet_basis_pct: Option<f64>,
@@ -244,6 +246,7 @@ pub fn reading_history(rows: Vec<HistoryReading>, per_node: usize) -> Vec<Readin
             entry.hardware_id = hardware_id;
         }
         entry.points.push(ReadingPoint {
+            seq: row.seq,
             at_ms: row.received_at_ms,
             captured_at_ms: row.captured_at_ms,
             moisture_wet_basis_pct: row.moisture_wet_basis_pct,
@@ -262,9 +265,12 @@ pub fn reading_history(rows: Vec<HistoryReading>, per_node: usize) -> Vec<Readin
         .collect()
 }
 
-/// SHA-256 over the exact series the history endpoint returns, in wire order.
-/// A reader can recompute it from the exported CSV; it is a content digest of
-/// the stored rows, not a gateway signature.
+/// SHA-256 over `safeheap-readings-v1\n{batch_id}\n{series JSON}`, where the
+/// JSON is exactly the `series` array the history endpoint serves, in wire
+/// order. Recompute it from that response text, not from parsed numbers or the
+/// CSV: a whole-number float is written `35.0` in JSON but `35` by JavaScript
+/// and in the CSV, so those bytes do not match. This is a content digest of the
+/// stored rows, not a gateway signature.
 pub fn readings_digest(batch_id: &str, series: &[ReadingSeries]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"safeheap-readings-v1\n");

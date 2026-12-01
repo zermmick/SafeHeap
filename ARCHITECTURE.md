@@ -14,7 +14,7 @@ The current software stack is:
 - MongoDB Atlas accessed only through the Rust service.
 - One Render Docker service serves both the compiled website and API routes. Vercel is optional; the browser must never connect directly to Atlas.
 
-Implemented parts include a single fixed batch, a 27-position layout, a telemetry ingest endpoint, reading deduplication, Atlas persistence, collection/raking records, and a TypeScript dashboard. The UI polls the API every four seconds. Demo actions and an isolated simulation view also exist.
+Implemented parts include a single fixed batch, a 27-position layout, a telemetry ingest endpoint, reading deduplication, stored per-sphere reading history with a content digest, Atlas persistence, collection/raking records, and a TypeScript dashboard. The UI polls the API every four seconds. Demo actions and an isolated simulation view also exist.
 
 Important limits in the current code:
 
@@ -25,6 +25,7 @@ Important limits in the current code:
 - OIDC login, opaque app sessions, a customer sign-in/setup page, operator-provisioned memberships, and per-request tenant authorization are implemented. Memberships are resolved by OIDC issuer plus subject; users with multiple active memberships must select a customer, and the server validates that selection. There is no public signup or role-specific permission model. `SAFEHEAP_INGEST_TOKEN` is required in production but authorizes only the fixed demo batch; customer hubs use operator-enrolled, SHA-256-hashed per-hub credentials in `x-safeheap-gateway-token`, with an explicit opt-in shared-token migration fallback.
 - Telemetry supports temperature, humidity, raw pad values, moisture estimates, battery, RSSI, firmware, calibration ID, timestamp, and edge risk index. Hub heartbeat exists as `POST /api/gateway/heartbeat`: it records last seen, firmware version and an optional reported queue depth, and derives online state from a configurable window. Heartbeats are not kept as history, so hub flapping is not yet visible. The water-activity, quality-flags, boot-ID, and calculation-version contract is still incomplete.
 - The server currently derives a risk level from moisture thresholds. The brief also describes local decision-making on hardware. The target below makes the hub the authoritative local alarm decision-maker.
+- Without MongoDB (`SAFEHEAP_STORAGE=local-json`, the development default) the demo keeps a bounded ring of received readings (2,000 rows, at most 200 per sphere) so the sparkline and CSV stay reproducible across restarts. Atlas keeps the full history; both are read through the same `/api/batches/{id}/readings` route.
 - The rendered brick stagger in CrystalLattice.tsx is visual only. Physical coordinates returned by the API still describe the configured grid.
 - The exporter and certificate are previews. The drying curve is illustrative, and no validated time-to-microbial-danger estimate exists.
 

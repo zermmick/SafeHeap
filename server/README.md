@@ -61,6 +61,7 @@ Availability depends on the runtime mode above.
 | POST | `/api/admin/gateways/revoke` | `x-safeheap-admin-token` required | Revoke an active hub credential |
 | GET | `/api/admin/tenant-migration-report` | `x-safeheap-admin-token` required | Count unassigned customer records; never changes records |
 | GET | `/api/batches/{id}?mode=copra\|peat&wet=true\|false` | Only fixed demo ID | Batch metadata, 27 lattice nodes, mesh geometry, risk bands, collection counts, curve |
+| GET | `/api/batches/{id}/readings?limit=1..200` | Demo or an owned customer batch | Stored readings grouped per sphere, newest points first-capped per sphere, plus a SHA-256 digest of the returned rows |
 | POST | `/api/ingest` | Demo: `x-safeheap-token`; customer: `x-safeheap-gateway-token` | Accept 1–500 readings for the demo batch or a registered customer batch |
 | GET | `/api/customer/batches` | OIDC session + active membership | List batches owned by the selected customer |
 | POST | `/api/customer/batches` | Session + membership + CSRF | Create a batch under the server-selected customer |

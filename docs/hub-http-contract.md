@@ -109,7 +109,9 @@ Content-Type: application/json
   a re-sent packet is counted as a duplicate instead of stored twice.
 - The full v2 payload is in `shared/sample-ingest-v2.json`; the server validates
   it, and derived moisture or risk values require `calibrationId` and
-  `calculationVersion`. A snapshot flagged `CALIBRATION_MISSING` must not also
+  `calculationVersion`. Sensor fields accept both the camelCase names
+  (`temperatureC`, `humidityPct`) and the hardware names from the fixture
+  (`sht4xTempC`, `sht4xRhPct`), so firmware can send either. A snapshot flagged `CALIBRATION_MISSING` must not also
   report derived moisture, or the batch is rejected with `400`.
 
 ## 5. Status codes
