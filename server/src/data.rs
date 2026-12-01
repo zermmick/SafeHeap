@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::heap::{CollectionSummary, GatewayState, MeshGeometry, SphereNode, TotemCommand};
 
@@ -183,6 +184,8 @@ pub struct ReadingSeries {
 pub struct ReadingHistory {
     pub batch_id: String,
     pub series: Vec<ReadingSeries>,
+    /// SHA-256 over the exact series below, in wire order.
+    pub digest: String,
 }
 
 /// A stored reading before it is grouped into per-sphere series. Storage rows
@@ -257,6 +260,20 @@ pub fn reading_history(rows: Vec<HistoryReading>, per_node: usize) -> Vec<Readin
             series
         })
         .collect()
+}
+
+/// SHA-256 over the exact series the history endpoint returns, in wire order.
+/// A reader can recompute it from the exported CSV; it is a content digest of
+/// the stored rows, not a gateway signature.
+pub fn readings_digest(batch_id: &str, series: &[ReadingSeries]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"safeheap-readings-v1\n");
+    hasher.update(batch_id.as_bytes());
+    hasher.update(b"\n");
+    if let Ok(rows) = serde_json::to_vec(series) {
+        hasher.update(rows);
+    }
+    hex::encode(hasher.finalize())
 }
 
 const TENANT_ID_MAX_LEN: usize = 64;
@@ -781,5 +798,28 @@ mod tests {
         let value = serde_json::to_value(&gateway).unwrap();
         assert_eq!(value["tenantId"], serde_json::json!("TENANT-1"));
         assert_eq!(value["status"], serde_json::json!("active"));
+    }
+
+    #[test]
+    fn readings_digest_covers_the_rows_it_returns() {
+        let row = |seq: u64, moisture: f64| HistoryReading {
+            node_id: "A1-1".to_string(),
+            device_id: Some("SPHERE-1".to_string()),
+            seq,
+            received_at_ms: seq as i64 * 100,
+            captured_at_ms: None,
+            moisture_wet_basis_pct: Some(moisture),
+            temperature_c: Some(34.0),
+            risk_level: Some("RISK".to_string()),
+        };
+        let series = reading_history(vec![row(1, 13.2), row(2, 13.1)], 40);
+        let digest = readings_digest("BATCH-1", &series);
+
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, readings_digest("BATCH-1", &series));
+        // The batch and every stored value are part of the digest.
+        assert_ne!(digest, readings_digest("BATCH-2", &series));
+        let changed = reading_history(vec![row(1, 13.3), row(2, 13.1)], 40);
+        assert_ne!(digest, readings_digest("BATCH-1", &changed));
     }
 }

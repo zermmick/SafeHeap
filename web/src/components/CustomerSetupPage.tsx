@@ -21,13 +21,15 @@ import {
 } from "../api";
 import type { CustomerBatchRecord, Mode } from "../data";
 
+/** A batch ID a judge can read: POLLACHI-YYYY-MM-B<day><hour><minute>. */
 function makeBatchId(): string {
-  const bytes = new Uint8Array(4);
-  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
-  const suffix = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
-    .join("")
-    .toUpperCase();
-  return `HEAP-${Date.now().toString(36).toUpperCase()}-${suffix}`;
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  const hour = String(now.getHours()).padStart(2, "0");
+  const minute = String(now.getMinutes()).padStart(2, "0");
+  return `POLLACHI-${year}-${month}-B${day}${hour}${minute}`;
 }
 
 function timeLabel(ms: number | null): string {

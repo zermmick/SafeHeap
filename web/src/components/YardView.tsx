@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import {
   thresholds,
   type BatchCounts,
@@ -14,10 +14,14 @@ import {
   type Zone,
 } from "../data";
 import type { BatchSummary, DemoAction } from "../api";
-import CrystalLattice, { nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "./CrystalLattice";
+import { nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "../lattice";
 import DemoPanel from "./DemoPanel";
 import RecoveryPanel from "./RecoveryPanel";
 import Sparkline from "./Sparkline";
+
+// The three.js scene is the largest dependency, so it loads after the data and
+// the text, not before them.
+const CrystalLattice = lazy(() => import("./CrystalLattice"));
 
 interface Props {
   batch: BatchMeta;
@@ -34,11 +38,9 @@ interface Props {
   history: ReadingHistory | null;
   updatedAt: number | null;
   mode: Mode;
-  frame: number;
   risk: number | null;
   selected: string;
   onSelect: (id: string) => void;
-  onFrame: (n: number) => void;
   onOpenExporter: () => void;
   onDemo: (action: DemoAction) => void;
   demoBusy: boolean;
@@ -114,11 +116,9 @@ export default function YardView({
   history,
   updatedAt,
   mode,
-  frame,
   risk,
   selected,
   onSelect,
-  onFrame,
   onOpenExporter,
   onDemo,
   demoBusy,
@@ -296,16 +296,18 @@ export default function YardView({
             className="yard-canvas"
             aria-label={`3D lattice with ${visibleZones} zones and ${visible.length} spheres`}
           >
-            <CrystalLattice
-              nodes={nodes}
-              zones={zones}
-              totem={totem}
-              selected={selected}
-              onSelect={onSelect}
-              layer={layer}
-              pingedId={null}
-              pingAt={null}
-            />
+            <Suspense fallback={<div className="lattice-fallback">Building the 3D yard…</div>}>
+              <CrystalLattice
+                nodes={nodes}
+                zones={zones}
+                totem={totem}
+                selected={selected}
+                onSelect={onSelect}
+                layer={layer}
+                pingedId={null}
+                pingAt={null}
+              />
+            </Suspense>
             <span className="canvas-hint">
               {activeNode ? "Drag to look around · tap the sphere again or press Esc to go back" : "Drag to orbit · tap a sphere to zoom in"}
             </span>
@@ -536,23 +538,6 @@ export default function YardView({
               Dashboard totem preview: <b>{totem.color}</b> · re-alert setting {totem.realertSecs}s
             </p>
             <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
-
-            <label className="slider-label" htmlFor="replay">
-              <span>Replay batch</span>
-              <b>Day {(frame / 24).toFixed(1)}</b>
-            </label>
-            <input
-              id="replay"
-              type="range"
-              min={0}
-              max={95}
-              value={frame}
-              onChange={(e) => onFrame(Number(e.target.value))}
-            />
-            <div className="range-ends">
-              <span>Fresh · 50%</span>
-              <span>Dry · 7%</span>
-            </div>
           </section>
 
           <section className="panel gateway" aria-label="Gateway status">

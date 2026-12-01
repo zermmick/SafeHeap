@@ -1968,9 +1968,12 @@ async fn get_batch_readings(
             .await?
     };
 
+    let series = data::reading_history(rows, per_node);
+    let digest = data::readings_digest(&id, &series);
     Ok(Json(data::ReadingHistory {
         batch_id: id,
-        series: data::reading_history(rows, per_node),
+        series,
+        digest,
     }))
 }
 
@@ -7171,6 +7174,7 @@ mod tests {
         assert_eq!(series.len(), 1);
         assert_eq!(series[0]["nodeId"], "A1-1");
         assert_eq!(series[0]["points"][0]["moistureWetBasisPct"], json!(13.2));
+        assert_eq!(body["digest"].as_str().map(str::len), Some(64));
     }
 }
 
