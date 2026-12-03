@@ -1,9 +1,9 @@
 import { Suspense, useEffect, useMemo, useRef } from "react";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
-import { Billboard, ContactShadows, Edges, Html, OrbitControls, RoundedBox, Text } from "@react-three/drei";
+import { Billboard, ContactShadows, Edges, Html, Line, OrbitControls, RoundedBox, Text } from "@react-three/drei";
 import * as THREE from "three";
-import type { SphereNode, TotemCommand, Zone } from "../data";
-import { nodeLayer, nodeState, nodeWord, type Layer } from "../lattice";
+import type { LiveBond, LiveNode, LiveTotem, LiveYard, SphereNode, TotemCommand, WetPocket, Zone } from "../data";
+import { meshBonds, nodeLayer, nodeState, nodeWord, type Layer } from "../lattice";
 
 const SOLID = {
   green: "#2b6a4f",
@@ -197,6 +197,212 @@ function LatticeNode({
         </Html>
       )}
     </group>
+  );
+}
+
+const LIVE_TONE = {
+  ok: "#8d795c",
+  watch: SOLID.orange,
+  alert: SOLID.red,
+};
+
+function liveColor(node: LiveNode): string {
+  if (node.stale) return SOLID.unknown;
+  if (node.latest.riskLevel === "CRITICAL") return SOLID.red;
+  if (node.latest.riskLevel === "RISK") return SOLID.orange;
+  if (node.latest.riskLevel === "NORMAL") return SOLID.green;
+  return SOLID.unknown;
+}
+
+/**
+ * One sphere at the place its hub RSSI implies. There is no plan slot here: the
+ * position is an estimate from the radio, and a silent sphere keeps its last
+ * place with a grey dashed ring instead of vanishing.
+ */
+function LiveSphere({
+  node,
+  selected,
+  onPick,
+}: {
+  node: LiveNode;
+  selected: boolean;
+  onPick: (id: string) => void;
+}) {
+  const body = useRef<THREE.Group>(null);
+  const color = liveColor(node);
+  const alerting = !node.stale && (node.latest.riskLevel === "RISK" || node.latest.riskLevel === "CRITICAL");
+  // A poorly connected sphere is a soft halo, not a confident dot.
+  const fixHalo =
+    node.posSource === "mesh" && (node.fixConfidence ?? 0) < 0.4
+      ? Math.max(0.18, node.fixErrorM ?? 0.6)
+      : null;
+  const label = node.stale
+    ? "Stale packet"
+    : node.latest.moistureWetBasisPct == null
+      ? "No moisture"
+      : `${node.latest.moistureWetBasisPct.toFixed(1)}% wb`;
+  // Only the selected sphere and the ones a worker must act on carry a tag;
+  // three dozen permanent labels overlap each other on a small canvas.
+  const showLabel = selected || node.stale || alerting || node.latest.riskLevel === "UNKNOWN";
+  const staleRing = useMemo(
+    () =>
+      Array.from({ length: 33 }, (_, index) => {
+        const angle = (index / 32) * Math.PI * 2;
+        return new THREE.Vector3(Math.cos(angle) * 0.55, 0.03 - node.position[1], Math.sin(angle) * 0.55);
+      }),
+    [node.position],
+  );
+
+  useFrame(({ clock }) => {
+    if (!body.current) return;
+    body.current.scale.setScalar(alerting ? 1.12 + Math.sin(clock.getElapsedTime() * 4.2) * 0.14 : 1);
+  });
+
+  return (
+    <group position={node.position}>
+      {fixHalo != null && (
+        <mesh raycast={() => {}}>
+          <sphereGeometry args={[fixHalo, 18, 18]} />
+          <meshBasicMaterial color={SOLID.unknown} transparent opacity={0.14} depthWrite={false} />
+        </mesh>
+      )}
+      <group ref={body}>
+        <mesh
+          onClick={(event: ThreeEvent<MouseEvent>) => {
+            event.stopPropagation();
+            onPick(selected ? "" : node.nodeId);
+          }}
+          onPointerOver={(event) => {
+            event.stopPropagation();
+            document.body.style.cursor = "pointer";
+          }}
+          onPointerOut={() => {
+            document.body.style.cursor = "auto";
+          }}
+        >
+          <sphereGeometry args={[0.34, 22, 22]} />
+          <meshStandardMaterial
+            color={color}
+            emissive={color}
+            emissiveIntensity={alerting ? 0.95 : 0.35}
+            roughness={0.3}
+            metalness={0.1}
+          />
+        </mesh>
+      </group>
+      {selected && (
+        <Billboard>
+          <mesh raycast={() => {}}>
+            <ringGeometry args={[0.5, 0.56, 48]} />
+            <meshBasicMaterial color="#ffffff" transparent opacity={0.9} depthWrite={false} />
+          </mesh>
+        </Billboard>
+      )}
+      <mesh rotation-x={-Math.PI / 2} raycast={() => {}}>
+        <ringGeometry args={[0.46, 0.58, 40]} />
+        <meshBasicMaterial
+          color={color}
+          transparent
+          opacity={node.stale ? 0.28 : 0.48}
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      {node.stale && (
+        <Line points={staleRing} color={SOLID.unknown} dashed dashSize={0.1} gapSize={0.09} lineWidth={1.4} transparent opacity={0.8} />
+      )}
+      {showLabel && (
+        <Html position={[0, 0.74, 0]} center distanceFactor={11} zIndexRange={[20, 0]} style={{ pointerEvents: "none" }}>
+          <div className={`node-label ${node.stale ? "unknown" : alerting ? "critical" : "stable"}`}>
+            <b>{node.nodeId}</b>
+            <span>{label}</span>
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+/** The hub pillar sits at the origin its distances are measured from. */
+function LiveHub({ totem }: { totem: LiveTotem }) {
+  const color = totem.color === "RED" ? SOLID.red : totem.color === "ORANGE" ? SOLID.orange : SOLID.green;
+  return (
+    <group position={[0, 0, 0]}>
+      <mesh position={[0, 0.12, 0]} castShadow>
+        <cylinderGeometry args={[0.3, 0.38, 0.24, 20]} />
+        <meshStandardMaterial color="#17241d" roughness={0.65} />
+      </mesh>
+      <mesh position={[0, 0.82, 0]} castShadow>
+        <cylinderGeometry args={[0.1, 0.13, 1.2, 16]} />
+        <meshStandardMaterial color="#1f4d3a" roughness={0.55} />
+      </mesh>
+      <mesh position={[0, 1.48, 0]} raycast={() => {}}>
+        <sphereGeometry args={[0.18, 18, 18]} />
+        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={totem.alertActive ? 2.2 : 1.1} roughness={0.2} />
+      </mesh>
+      {totem.alertActive && (
+        <mesh position={[0, 1.48, 0]} raycast={() => {}}>
+          <sphereGeometry args={[0.34, 16, 16]} />
+          <meshBasicMaterial color={color} transparent opacity={0.2} depthWrite={false} />
+        </mesh>
+      )}
+      <Text position={[0, 1.88, 0]} fontSize={0.24} color="#4b5348" anchorX="center">
+        HUB
+      </Text>
+    </group>
+  );
+}
+
+/** The radio bond between neighbouring spheres, dashed so it never reads as wire. */
+function LiveBonds({ bonds, nodes }: { bonds: LiveBond[]; nodes: LiveNode[] }) {
+  const positions = new Map(nodes.map((node) => [node.nodeId, node.position]));
+  return (
+    <>
+      {bonds.map((bond) => {
+        const from = positions.get(bond.from);
+        const to = positions.get(bond.to);
+        if (!from || !to) return null;
+        return (
+          <Line
+            key={`${bond.from}-${bond.to}`}
+            points={[new THREE.Vector3(...from), new THREE.Vector3(...to)]}
+            color={LIVE_TONE[bond.tone]}
+            dashed
+            dashSize={0.16}
+            gapSize={0.12}
+            lineWidth={bond.tone === "ok" ? 1.2 : 2}
+            transparent
+            opacity={bond.tone === "ok" ? 0.55 : 0.9}
+          />
+        );
+      })}
+    </>
+  );
+}
+
+/**
+ * Coarse RF residual cells from the dry-pinned solve. A red haze is excess
+ * path loss between spheres, not a moisture reading; it marks where to look.
+ */
+function LiveWetPockets({ pockets }: { pockets: WetPocket[] }) {
+  return (
+    <>
+      {pockets.map((pocket, index) => (
+        <mesh
+          key={`${pocket.x}:${pocket.z}:${index}`}
+          position={[pocket.x, 0.18, pocket.z]}
+          raycast={() => {}}
+        >
+          <boxGeometry args={[0.92, 0.3, 0.92]} />
+          <meshBasicMaterial
+            color={SOLID.red}
+            transparent
+            opacity={0.05 + pocket.wetness * 0.18}
+            depthWrite={false}
+          />
+        </mesh>
+      ))}
+    </>
   );
 }
 
@@ -458,6 +664,9 @@ export default function CrystalLattice({
   pingedId,
   pingAt,
   resetView = 0,
+  live = null,
+  showPlan = true,
+  bondMode = "assigned",
 }: {
   nodes: SphereNode[];
   zones: Zone[];
@@ -468,10 +677,22 @@ export default function CrystalLattice({
   pingedId: string | null;
   pingAt: number | null;
   resetView?: number;
+  /** Live hub spheres, drawn instead of the plan lattice when present. */
+  live?: LiveYard | null;
+  showPlan?: boolean;
+  /** `discovered` draws solved radio links; `assigned` draws plan adjacency. */
+  bondMode?: "discovered" | "assigned";
 }) {
   const placed = useMemo(() => brickCourses(nodes), [nodes]);
+  const liveBonds = useMemo(() => {
+    if (!live) return [];
+    if (bondMode === "discovered" && live.nodes.some((node) => node.posSource === "mesh")) {
+      return meshBonds(live.nodes);
+    }
+    return live.bonds;
+  }, [live, bondMode]);
   const visible = layer === "all" ? placed : placed.filter((node) => nodeLayer(node) === layer);
-  const focus = visible.find((node) => node.id === selected) ?? null;
+  const focus = showPlan ? (visible.find((node) => node.id === selected) ?? null) : null;
 
   return (
     <Canvas
@@ -502,19 +723,37 @@ export default function CrystalLattice({
         </mesh>
         <gridHelper args={[9.4, 9, "#c9b694", "#ded0b8"]} position={[0, 0.005, 0]} />
         <FloorLabels zones={zones} />
-        <LayerTrellis nodes={placed} />
-        <HeapShell />
-        <YardTotem command={totem} />
-        <LatticeBonds nodes={placed} layer={layer} />
-        {visible.map((node) => (
-          <LatticeNode
-            key={node.id}
-            node={node}
-            selected={node.id === selected}
-            onPick={onSelect}
-            pingAt={node.id === pingedId ? pingAt : null}
-          />
-        ))}
+        {showPlan ? (
+          <>
+            <LayerTrellis nodes={placed} />
+            <HeapShell />
+            <YardTotem command={totem} />
+            <LatticeBonds nodes={placed} layer={layer} />
+            {visible.map((node) => (
+              <LatticeNode
+                key={node.id}
+                node={node}
+                selected={node.id === selected}
+                onPick={onSelect}
+                pingAt={node.id === pingedId ? pingAt : null}
+              />
+            ))}
+          </>
+        ) : (
+          <>
+            {live && <LiveHub totem={live.totem} />}
+            {live && <LiveWetPockets pockets={live.wetPockets ?? []} />}
+            {live && <LiveBonds bonds={liveBonds} nodes={live.nodes} />}
+            {live?.nodes.map((node) => (
+              <LiveSphere
+                key={node.nodeId}
+                node={node}
+                selected={node.nodeId === selected}
+                onPick={onSelect}
+              />
+            ))}
+          </>
+        )}
         <ContactShadows
           position={[0, 0.01, 0]}
           opacity={0.2}

@@ -6,6 +6,7 @@ import {
   createCustomerBatch,
   deployCustomerSphere,
   enrollCustomerGateway,
+  revokeCustomerGateway,
   fetchCurrentUser,
   fetchCustomerBatch,
   listCustomerBatches,
@@ -84,6 +85,8 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
   const [hubId, setHubId] = useState("");
   const [hubBusy, setHubBusy] = useState(false);
   const [issued, setIssued] = useState<{ hubId: string; credential: string } | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState("");
+  const [revokeBusy, setRevokeBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -416,6 +419,23 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
     }
   }
 
+  async function handleRevokeHub(id: string) {
+    setRevokeBusy(true);
+    setError("");
+    try {
+      await revokeCustomerGateway(id, tenantId);
+      if (issued?.hubId === id) setIssued(null);
+      setRevokeTarget("");
+      const hubs = await listCustomerGateways(tenantId);
+      setGateways(hubs.gateways);
+      setOnlineWindowSeconds(hubs.onlineWindowSeconds);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revoke the hub token");
+    } finally {
+      setRevokeBusy(false);
+    }
+  }
+
   async function copyHubCredential() {
     if (!issued) return;
     try {
@@ -733,7 +753,8 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                   <h2>Hubs</h2>
                   <p>
                     Create a hub credential, paste it into the hub once, then watch its heartbeat. Online means a
-                    heartbeat inside the API&apos;s {onlineWindowSeconds}-second window.
+                    heartbeat inside the API&apos;s {onlineWindowSeconds}-second window. Revoke a token whose hub is lost
+                    or leaked; that hub can be enrolled again for a fresh one.
                   </p>
                 </div>
                 <span className="hw-count">{gateways.length}</span>
@@ -793,6 +814,7 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                         <th>Last heartbeat</th>
                         <th>Firmware</th>
                         <th>Queued readings</th>
+                        <th>Token</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -806,6 +828,36 @@ export default function CustomerSetupPage({ embedded = false }: { embedded?: boo
                           <td>{tableTime(gateway.lastSeenAtMs)}</td>
                           <td>{gateway.firmwareVersion ?? "—"}</td>
                           <td>{gateway.queueDepth ?? "—"}</td>
+                          <td>
+                            {gateway.status === "revoked" ? (
+                              <span className="muted">Revoked</span>
+                            ) : revokeTarget === gateway.hubId ? (
+                              <div className="hub-revoke-actions">
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() => void handleRevokeHub(gateway.hubId)}
+                                  disabled={revokeBusy || !canManage}
+                                >
+                                  {revokeBusy ? "Revoking…" : "Confirm"}
+                                </button>
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() => setRevokeTarget("")}
+                                  disabled={revokeBusy}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                className="btn btn-ghost"
+                                onClick={() => setRevokeTarget(gateway.hubId)}
+                                disabled={!canManage}
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

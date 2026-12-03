@@ -110,7 +110,7 @@ mod tests {
     use crate::data::Mode;
     use crate::heap::{
         CollectionEvent, CollectionSource, SensorTelemetry, build_nodes, collect,
-        collection_summary, record_reading,
+        collection_summary, record_live_reading, record_reading,
     };
 
     fn temp_path(name: &str) -> PathBuf {
@@ -166,6 +166,34 @@ mod tests {
         let nodes = build_nodes(Mode::Copra, false, &restored);
         assert_eq!(nodes.iter().filter(|node| node.detected).count(), 1);
         assert_eq!(collection_summary(&nodes).left, 26);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_hub_reports_survive_a_snapshot() {
+        let path = temp_path("live-history");
+        let mut runtime = HeapRuntime::default();
+        record_live_reading(
+            &mut runtime,
+            "SH-01",
+            9,
+            SensorTelemetry {
+                moisture_wet_basis_pct: Some(17.4),
+                ..SensorTelemetry::default()
+            },
+            1_000,
+        );
+        assert!(save(&path, &runtime));
+
+        let restored = load(&path).expect("snapshot loads");
+        assert_eq!(restored.history.len(), 1);
+        assert_eq!(restored.history[0].id, "SH-01");
+        assert_eq!(restored.history[0].moisture, Some(17.4));
+        assert!(
+            restored.readings.is_empty(),
+            "a live sphere is not a planned slot"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

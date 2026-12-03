@@ -706,6 +706,30 @@ impl MongoStore {
         Ok(spheres)
     }
 
+    /// Spheres registered under one hardware ID in a tenant, across batches.
+    /// A live serial packet names only the hardware ID, so this is how it finds
+    /// the registration that should display it.
+    pub async fn customer_spheres_by_hardware_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        hardware_id: &str,
+    ) -> Result<Vec<CustomerSphereRecord>, String> {
+        let mut cursor = self
+            .customer_spheres
+            .find(doc! { "tenantId": tenant_id.as_str(), "hardwareId": hardware_id })
+            .await
+            .map_err(|_| "MongoDB sphere query failed".to_string())?;
+        let mut spheres = Vec::new();
+        while let Some(sphere) = cursor
+            .try_next()
+            .await
+            .map_err(|_| "MongoDB sphere cursor failed".to_string())?
+        {
+            spheres.push(sphere);
+        }
+        Ok(spheres)
+    }
+
     pub async fn collect_customer_sphere_for_tenant(
         &self,
         tenant_id: &TenantId,

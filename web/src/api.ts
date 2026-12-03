@@ -7,6 +7,7 @@ import type {
   CustomerBatchRecord,
   CustomerSphereRecord,
   GatewayState,
+  LiveYard,
   MeshGeometry,
   Mode,
   Point,
@@ -450,6 +451,48 @@ export async function enrollCustomerGateway(
     body: JSON.stringify({ hubId }),
   });
   return parse(response);
+}
+
+export interface RevokedCustomerGateway {
+  hubId: string;
+  status: "revoked";
+  revokedAtMs: number;
+}
+
+/** Retire this hub's credential; the token stops working immediately. */
+export async function revokeCustomerGateway(
+  hubId: string,
+  customerId: string,
+): Promise<RevokedCustomerGateway> {
+  const response = await fetch(apiUrl(`/api/customer/gateways/${encodeURIComponent(hubId)}`), {
+    method: "DELETE",
+    credentials: "include",
+    headers: customerHeaders(customerId, true),
+  });
+  return parse(response);
+}
+
+/** The live hub stream: latest packet per sphere, its position and the totem. */
+export async function fetchLiveYard(signal?: AbortSignal): Promise<LiveYard> {
+  // A live poll must never be served from the browser cache.
+  const response = await fetch(apiUrl("/api/heap/live"), { signal, cache: "no-store" });
+  return parse<LiveYard>(response);
+}
+
+export interface LivePingResult {
+  ok: boolean;
+  nodeId: string;
+  requestedAtMs: number;
+}
+
+/** Queue a find-me ping; the serial bridge writes it to the hub. */
+export async function pingLiveNode(nodeId: string): Promise<LivePingResult> {
+  const response = await fetch(apiUrl("/api/heap/ping"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ nodeId }),
+  });
+  return parse<LivePingResult>(response);
 }
 
 export interface HealthStatus {

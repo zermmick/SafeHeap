@@ -462,13 +462,14 @@ impl HeapRuntime {
     }
 
     /// Drop entries for spheres that are not in the current lattice, so a
-    /// snapshot from an older layout cannot resurrect them.
+    /// snapshot from an older layout cannot resurrect them. Stored history is
+    /// left alone: it is a record of reports the hub actually sent, including
+    /// live spheres that were never planned positions.
     pub fn prune_unknown(&mut self) {
         let known: HashSet<String> = layout().into_iter().map(|spec| spec.id).collect();
         self.raked.retain(|id, _| known.contains(id));
         self.moisture.retain(|id, _| known.contains(id));
         self.readings.retain(|id, _| known.contains(id));
-        self.history.retain(|row| known.contains(&row.id));
         self.collected.retain(|id, _| known.contains(id));
     }
 }
@@ -767,6 +768,34 @@ pub fn record_reading_with(
         },
     );
     true
+}
+
+/// Store a live hub packet as a report in the batch record.
+///
+/// A live sphere reports under the hub's own device ID and has no planned
+/// lattice slot, so the row goes into the stored history (which the readings
+/// endpoint, the trend, the CSV and the record digest all read) and stays out
+/// of `readings`, so the plan lattice never claims it as a configured position.
+pub fn record_live_reading(
+    runtime: &mut HeapRuntime,
+    node_id: &str,
+    seq: u64,
+    telemetry: SensorTelemetry,
+    received_at_ms: i64,
+) {
+    push_history(
+        runtime,
+        StoredReading {
+            id: node_id.to_string(),
+            device_id: Some(node_id.to_string()),
+            seq,
+            at_ms: received_at_ms,
+            captured_at_ms: telemetry.captured_at_epoch_ms,
+            moisture: telemetry.moisture_wet_basis_pct,
+            temperature: telemetry.temperature_c,
+            risk_level: telemetry.risk_level,
+        },
+    );
 }
 
 /// Append one report and keep the ring bounded: newest rows overall, and at

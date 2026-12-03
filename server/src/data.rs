@@ -188,6 +188,8 @@ pub struct ReadingHistory {
     pub series: Vec<ReadingSeries>,
     /// SHA-256 over the exact series below, in wire order.
     pub digest: String,
+    /// Gateway-signed token over the digest, or `None` when there are no rows.
+    pub signed_record: Option<crate::certificate::SignedRecord>,
 }
 
 /// A stored reading before it is grouped into per-sphere series. Storage rows
