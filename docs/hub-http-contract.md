@@ -136,3 +136,86 @@ Content-Type: application/json
   must not substitute its own formula.
 - Do not send a time-to-danger estimate. The API rejects that field.
 - Do not retry a `401` in a loop. A revoked credential does not come back.
+
+## 7. Live serial bridge (bench hub or Wokwi)
+
+The reference sketch prints one flat JSON line per sphere packet. On the laptop
+the hub is plugged into, `tools/hub-bridge.py` forwards those lines to the
+website and writes the website's totem and find-me commands back over the same
+USB serial port.
+
+This is the **live display** path, and every accepted packet is also written to
+the demo batch's stored readings, so the Record view, the moisture sparkline and
+the process record show what the hub actually sent. Dedupe and tenant ownership
+still belong to `/api/ingest` with a per-hub credential; the bridge does not
+replace that for a production hub.
+
+```http
+POST /api/heap/telemetry
+Content-Type: application/json
+x-safeheap-token: <only when SAFEHEAP_INGEST_TOKEN is set>
+
+{"node_id": "SH-01", "seq": 41, "temp_c": 29.9, "rh_pct": 86.4,
+ "moisture_wb": 13.9, "rssi_drop_db": 0.0, "hub_rssi": -46,
+ "active_pads": 1, "risk_level": "RISK"}
+```
+
+| Field | Type | Required | Rule |
+|---|---|---|---|
+| `node_id` | string | yes | 1–64 chars of letters, digits, `-`, `_`, `.`, `:` |
+| `risk_level` | `NORMAL` / `RISK` / `CRITICAL` / `UNKNOWN` | yes | the hub's local rule set |
+| `moisture_wb` | number | no | 0–100 % wet basis; the server never derives it |
+| `temp_c`, `rh_pct` | number | no | −40–125 °C, 0–100 % |
+| `hub_rssi` | integer | no | −127–0 dBm, measured by the hub radio |
+| `rssi_drop_db` | number | no | 0–60 dB of sphere-to-sphere loss |
+| `active_pads`, `battery_v`, `seq`, `captured_at_ms` | number | no | contact pads 0–4, battery 0–6 V |
+
+Both `node_id` and `nodeId` spellings are accepted. Unknown fields are rejected
+with `400`, so a firmware change and this route have to land together.
+Response `202`:
+
+```json
+{"accepted": true, "staleAfterMs": 10000,
+ "node": {"nodeId": "SH-01", "distanceM": 1.7, "position": [0.85, 0.42, 1.47],
+          "latest": {"moistureWetBasisPct": 13.9, "riskLevel": "RISK", "...": "..."}}}
+```
+
+### Reading it
+
+`GET /api/heap/live` (and `GET /api/heap/state`, same body) returns:
+
+- `nodes[]` — newest packet per sphere plus `ageMs`, `stale`, `distanceM`,
+  `position` (metres from the hub, +x east, +y up, +z north) and the smoothed
+  hub RSSI (a five-packet average).
+- `totem` — `GREEN` / `ORANGE` / `RED`, the worst fresh decision and the spheres
+  behind it. A stale sphere does not drive the totem.
+- `bonds[]` — neighbouring spheres, their worst `rssi_drop_db`, and a tone:
+  `ok`, `watch` above 10 dB, `alert` at 14 dB or more.
+- `pendingPing` — `{nodeId, requestedAtMs}` for up to 8 s after the page asks.
+
+A sphere is stale after 10 s without a packet and the yard draws it with a
+grey dashed ring. Distance is a log-distance estimate (`-40 dBm` at 1 m,
+exponent 2.6, clamped to 0.4–4.5 m): it places a sphere on the floor, it is not
+a surveyed coordinate and never feeds the moisture or risk decision.
+
+### Commands back to the hub
+
+```http
+POST /api/heap/ping
+Content-Type: application/json
+
+{"nodeId": "SH-01"}
+```
+
+The bridge polls `/api/heap/state` once a second and writes `PING:SH-01` to the
+serial port once per `requestedAtMs`; it also writes `G`, `Y` or `R` whenever
+the totem colour changes. A token-protected deployment requires the same
+`x-safeheap-token` for both the telemetry and the ping.
+
+```bash
+pip install pyserial
+python tools/hub-bridge.py --port COM5 --base-url http://127.0.0.1:8080
+# hosted demo:
+SAFEHEAP_TOKEN=... python tools/hub-bridge.py --port /dev/cu.usbserial-0001 \
+  --base-url https://safeheap.onrender.com
+```

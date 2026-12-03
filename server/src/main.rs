@@ -1,5 +1,8 @@
+mod certificate;
 mod data;
 mod heap;
+mod live;
+mod mesh;
 mod mongo_store;
 mod store;
 
@@ -615,6 +618,32 @@ impl CustomerStore {
         }
     }
 
+    /// Spheres registered under one hardware ID in a tenant, across batches.
+    async fn customer_spheres_by_hardware(
+        &self,
+        tenant_id: &TenantId,
+        hardware_id: &str,
+    ) -> Result<Vec<CustomerSphereRecord>, ApiError> {
+        match self {
+            Self::MongoDb(database) => database
+                .customer_spheres_by_hardware_for_tenant(tenant_id, hardware_id)
+                .await
+                .map_err(|_| Self::mongo_error("sphere lookup")),
+            Self::Memory(store) => {
+                let data = store.data.lock().map_err(|_| Self::lock_error())?;
+                Ok(data
+                    .spheres
+                    .values()
+                    .filter(|sphere| {
+                        sphere.hardware_id == hardware_id
+                            && sphere.tenant_id.as_ref() == Some(tenant_id)
+                    })
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
     async fn register_customer_sphere(
         &self,
         tenant_id: &TenantId,
@@ -1114,6 +1143,12 @@ struct AppState {
     seen: Arc<Mutex<HashSet<String>>>,
     closed: Arc<Mutex<HashMap<String, String>>>,
     heap: Arc<Mutex<HeapRuntime>>,
+    /// Packets forwarded from a hub's USB serial bridge. Process-local: the
+    /// durable copy is the hub's authenticated ingest upload.
+    live: Arc<Mutex<live::LiveYard>>,
+    /// Signs the stored-row digest so the process record can be verified
+    /// offline against the JWK carried in its token.
+    signer: certificate::RecordSigner,
     persist_gate: Arc<tokio::sync::Mutex<()>>,
     state_path: Arc<PathBuf>,
     mongo: Option<MongoStore>,
@@ -1232,6 +1267,8 @@ impl AppState {
             seen: Arc::new(Mutex::new(HashSet::new())),
             closed: Arc::new(Mutex::new(HashMap::new())),
             heap: Arc::new(Mutex::new(runtime)),
+            live: Arc::new(Mutex::new(live::LiveYard::default())),
+            signer: certificate::RecordSigner::from_env(),
             persist_gate: Arc::new(tokio::sync::Mutex::new(())),
             state_path,
             mongo,
@@ -1722,6 +1759,12 @@ impl AppState {
         })
     }
 
+    fn live(&self) -> Result<std::sync::MutexGuard<'_, live::LiveYard>, ApiError> {
+        self.live
+            .lock()
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "live yard lock poisoned"))
+    }
+
     /// Keep a local recovery copy and write the active heap state to Atlas.
     async fn persist(&self) -> Result<(), ApiError> {
         let _serial = self.persist_gate.lock().await;
@@ -1796,6 +1839,9 @@ struct Snapshot {
     node_id: String,
     #[serde(default, alias = "slot_id", alias = "position_id")]
     slot_id: Option<String>,
+    /// The locked document contract has no sequence counter; a packet without
+    /// one falls back to its capture time (or receipt time) in `ingest`.
+    #[serde(default)]
     seq: u64,
     #[serde(flatten)]
     telemetry: SensorTelemetry,
@@ -1807,7 +1853,7 @@ struct Snapshot {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchIngestRequest {
-    #[serde(alias = "schema_version")]
+    #[serde(default = "default_schema_version", alias = "schema_version")]
     schema_version: u32,
     #[serde(alias = "batch_id")]
     batch_id: String,
@@ -1823,7 +1869,7 @@ struct BatchIngestRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SingleIngestRequest {
-    #[serde(alias = "schema_version")]
+    #[serde(default = "default_schema_version", alias = "schema_version")]
     schema_version: u32,
     #[serde(alias = "batch_id")]
     batch_id: String,
@@ -1973,10 +2019,13 @@ async fn get_batch_readings(
 
     let series = data::reading_history(rows, per_node);
     let digest = data::readings_digest(&id, &series);
+    let rows = series.iter().map(|item| item.points.len()).sum::<usize>();
+    let signed_record = (rows > 0).then(|| state.signer.sign(&id, &digest, rows, heap::now_ms()));
     Ok(Json(data::ReadingHistory {
         batch_id: id,
         series,
         digest,
+        signed_record,
     }))
 }
 
@@ -2484,6 +2533,38 @@ async fn ingest_target(state: &AppState, batch_id: &str) -> Result<IngestTarget,
     })
 }
 
+/// The original handover schema predates `schemaVersion`; treat a bare packet
+/// as the v1 contract rather than rejecting it.
+fn default_schema_version() -> u32 {
+    1
+}
+
+/// Map the locked document's `status_color` onto the server's risk levels when
+/// a packet does not carry `riskLevel` directly.
+fn risk_from_status_color(value: &str) -> Option<RiskLevel> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "GREEN" | "NORMAL" => Some(RiskLevel::Normal),
+        "YELLOW" | "AMBER" | "RISK" => Some(RiskLevel::Risk),
+        "RED" | "CRITICAL" => Some(RiskLevel::Critical),
+        "UNKNOWN" => Some(RiskLevel::Unknown),
+        _ => None,
+    }
+}
+
+fn document_seq(telemetry: &SensorTelemetry, received_at_ms: i64, index: usize) -> u64 {
+    telemetry
+        .captured_at_epoch_ms
+        .filter(|value| *value > 0)
+        .map(|value| value as u64)
+        .or_else(|| {
+            telemetry
+                .timestamp_epoch
+                .filter(|value| *value > 0)
+                .map(|value| value.saturating_mul(1000) as u64)
+        })
+        .unwrap_or_else(|| (received_at_ms.max(1) as u64) + index as u64)
+}
+
 fn unregistered_devices(payload: &BatchIngestRequest, registered: &HashSet<String>) -> Vec<String> {
     let mut missing: Vec<String> = payload
         .snapshots
@@ -2565,10 +2646,11 @@ fn validate_ingest(payload: &BatchIngestRequest, is_customer: bool) -> Result<()
             "nodeId, slotId and bootId must be valid non-empty identities",
         ));
     }
-    if payload
-        .snapshots
-        .iter()
-        .any(|snapshot| snapshot.telemetry.clock_hours_remaining.is_some())
+    if v2
+        && payload
+            .snapshots
+            .iter()
+            .any(|snapshot| snapshot.telemetry.clock_hours_remaining.is_some())
     {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -2595,18 +2677,22 @@ fn validate_ingest(payload: &BatchIngestRequest, is_customer: bool) -> Result<()
         ));
     }
 
-    if payload.snapshots.iter().any(|snapshot| {
-        let telemetry = &snapshot.telemetry;
-        let derived = telemetry.moisture_wet_basis_pct.is_some()
-            || telemetry.moisture_dry_basis_pct.is_some()
-            || telemetry.water_activity.is_some()
-            || telemetry
-                .risk_level
-                .is_some_and(|level| level != RiskLevel::Unknown);
-        derived
-            && (!required(telemetry.calibration_id.as_deref())
-                || !required(telemetry.calculation_version.as_deref()))
-    }) {
+    // The original document schema carries derived values without calibration
+    // metadata, so only the strict v2 contract enforces that pairing.
+    if v2
+        && payload.snapshots.iter().any(|snapshot| {
+            let telemetry = &snapshot.telemetry;
+            let derived = telemetry.moisture_wet_basis_pct.is_some()
+                || telemetry.moisture_dry_basis_pct.is_some()
+                || telemetry.water_activity.is_some()
+                || telemetry
+                    .risk_level
+                    .is_some_and(|level| level != RiskLevel::Unknown);
+            derived
+                && (!required(telemetry.calibration_id.as_deref())
+                    || !required(telemetry.calculation_version.as_deref()))
+        })
+    {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "derived values require calibrationId and calculationVersion",
@@ -2773,8 +2859,12 @@ async fn ingest(
     let mut rejected = 0usize;
     let mut stored = 0usize;
     let mut accepted_snapshots = Vec::new();
+    // Readings whose node id is not a planned lattice slot. The anchor-free
+    // document contract has no slot assignment, so these are kept as stored
+    // history rows instead of being counted as dropped.
+    let mut offlattice_snapshots = Vec::new();
     let mut accepted_reports: HashMap<String, i64> = HashMap::new();
-    for snapshot in &payload.snapshots {
+    for (index, snapshot) in payload.snapshots.iter().enumerate() {
         let device_id = snapshot.node_id.as_str();
         let position_id = if is_customer {
             device_id
@@ -2783,13 +2873,25 @@ async fn ingest(
         };
         let mut telemetry = snapshot.telemetry.clone();
         telemetry.hardware_id = Some(snapshot.node_id.clone());
+        if telemetry.risk_level.is_none() {
+            telemetry.risk_level = telemetry
+                .status_color
+                .as_deref()
+                .and_then(risk_from_status_color);
+        }
+        if telemetry.captured_at_epoch_ms.is_none() {
+            telemetry.captured_at_epoch_ms = telemetry
+                .timestamp_epoch
+                .filter(|value| *value > 0)
+                .map(|value| value.saturating_mul(1000));
+        }
+        let seq = if snapshot.seq > 0 {
+            snapshot.seq
+        } else {
+            document_seq(&snapshot.telemetry, received_at_ms, index)
+        };
         let boot_id = telemetry.boot_id.clone();
-        let key = dedupe_key(
-            &payload.batch_id,
-            device_id,
-            boot_id.as_deref(),
-            snapshot.seq,
-        );
+        let key = dedupe_key(&payload.batch_id, device_id, boot_id.as_deref(), seq);
         let inserted = if is_customer {
             let tenant_id = tenant_by_device.get(device_id).ok_or_else(|| {
                 error(
@@ -2805,7 +2907,7 @@ async fn ingest(
                     position_id,
                     device_id,
                     boot_id.as_deref(),
-                    snapshot.seq,
+                    seq,
                     telemetry.clone(),
                     received_at_ms,
                 )
@@ -2818,7 +2920,7 @@ async fn ingest(
                     position_id,
                     device_id,
                     boot_id.as_deref(),
-                    snapshot.seq,
+                    seq,
                     telemetry.clone(),
                     received_at_ms,
                 )
@@ -2851,8 +2953,11 @@ async fn ingest(
         } else if heap::node_exists(position_id) {
             // A demo report is only accepted once the heap store takes it; an
             // out-of-order sequence must not be reported as accepted.
-            accepted_snapshots.push((snapshot.seq, position_id.to_string(), telemetry));
+            accepted_snapshots.push((seq, position_id.to_string(), telemetry));
         } else {
+            // Not a planned position, but still a real report. Keep it in the
+            // stored history so the Record view, CSV and digest see it.
+            offlattice_snapshots.push((seq, position_id.to_string(), telemetry));
             unmapped += 1;
         }
     }
@@ -2900,6 +3005,10 @@ async fn ingest(
                         "rejected an out-of-order demo reading"
                     );
                 }
+            }
+            for (seq, node_id, telemetry) in offlattice_snapshots {
+                heap::record_live_reading(&mut runtime, &node_id, seq, telemetry, received_at_ms);
+                stored += 1;
             }
         }
         accepted = stored;
@@ -3541,7 +3650,10 @@ fn gateway_status_view(gateway: &CustomerGatewayRecord, now_ms: i64, window_secs
         "lastSeenAtMs": gateway.last_seen_at_ms,
         "firmwareVersion": gateway.firmware_version,
         "queueDepth": gateway.queue_depth,
-        "online": gateway_is_online(gateway.last_seen_at_ms, now_ms, window_secs),
+        // A retired credential is never online, even if the hub reported
+        // seconds before it was revoked.
+        "online": gateway.status == GatewayStatus::Active
+            && gateway_is_online(gateway.last_seen_at_ms, now_ms, window_secs),
     })
 }
 
@@ -3645,6 +3757,39 @@ async fn list_customer_gateways(
             .map(|gateway| gateway_status_view(gateway, now_ms, window_secs))
             .collect::<Vec<_>>(),
         "onlineWindowSeconds": window_secs,
+    })))
+}
+
+/// Retire a hub credential for the caller's own workspace. This is the path
+/// that does not need the admin token: the tenant comes from the session or
+/// open workspace, and a revoked hash stops matching ingest and heartbeats.
+/// The hub may be enrolled again to receive a fresh token.
+async fn revoke_workspace_gateway(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(hub_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.customer_write_context(&headers).await?;
+    let hub_id = customer_text(&hub_id, 128)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "hubId must be a stable simple ID"))?;
+    let gateway = state
+        .customer_store()
+        .customer_gateway_by_hub(&hub_id)
+        .await?
+        .filter(|gateway| gateway.tenant_id == *context.tenant_id())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "active hub not found"))?;
+    let revoked_at_ms = heap::now_ms();
+    let revoked = state
+        .customer_store()
+        .revoke_customer_gateway(context.tenant_id(), &hub_id, revoked_at_ms)
+        .await?;
+    if !revoked {
+        return Err(error(StatusCode::NOT_FOUND, "active hub not found"));
+    }
+    Ok(Json(json!({
+        "hubId": gateway.hub_id,
+        "status": GatewayStatus::Revoked.as_str(),
+        "revokedAtMs": revoked_at_ms,
     })))
 }
 
@@ -4377,20 +4522,27 @@ mod tests {
         }
     }
 
+    /// Each router test writes its own snapshot file. A shared path made
+    /// parallel tests race on the atomic rename and fail intermittently.
+    static NEXT_STATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     fn test_state(
         demo_mutations_enabled: bool,
         ingest_token: Option<&str>,
         admin_token: Option<&str>,
     ) -> AppState {
+        let state_id = NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         AppState {
             seen: Arc::new(Mutex::new(HashSet::new())),
             closed: Arc::new(Mutex::new(HashMap::new())),
             heap: Arc::new(Mutex::new(HeapRuntime::default())),
+            live: Arc::new(Mutex::new(live::LiveYard::default())),
+            signer: certificate::RecordSigner::random(),
             persist_gate: Arc::new(tokio::sync::Mutex::new(())),
-            state_path: Arc::new(
-                std::env::temp_dir()
-                    .join(format!("safeheap-router-test-{}.json", std::process::id())),
-            ),
+            state_path: Arc::new(std::env::temp_dir().join(format!(
+                "safeheap-router-test-{}-{state_id}.json",
+                std::process::id()
+            ))),
             mongo: None,
             customer_store: CustomerStore::Memory(MemoryCustomerStore::default()),
             environment: RuntimeEnvironment::Development,
@@ -6511,6 +6663,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_leaked_hub_credential_can_be_revoked_from_the_workspace() {
+        let mut state = test_state(true, None, None);
+        state.allowed_origins = vec!["https://app.example.test".to_string()];
+        let app = Router::new().nest("/api", api_router(state));
+        let headers = same_origin_headers("https://app.example.test");
+
+        let created = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/customer/gateways",
+            headers.clone(),
+            json!({ "hubId": "LEAKED-HUB-01" }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let credential = response_json(created).await["credential"]
+            .as_str()
+            .expect("the plaintext credential is returned once")
+            .to_string();
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/gateway/heartbeat",
+                gateway_headers(&credential),
+                json!({ "hubId": "LEAKED-HUB-01" }),
+            )
+            .await
+            .status(),
+            StatusCode::OK,
+            "the fresh credential works before it is retired"
+        );
+
+        // A workspace retires its own hub without an admin token.
+        let revoked = customer_json_request(
+            &app,
+            Method::DELETE,
+            "/api/customer/gateways/LEAKED-HUB-01",
+            headers.clone(),
+            json!({}),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(response_json(revoked).await["status"], "revoked");
+
+        // The leaked token is dead for heartbeats, not merely hidden in the UI.
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::POST,
+                "/api/gateway/heartbeat",
+                gateway_headers(&credential),
+                json!({ "hubId": "LEAKED-HUB-01" }),
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let listed = response_json(
+            customer_json_request(
+                &app,
+                Method::GET,
+                "/api/customer/gateways",
+                headers.clone(),
+                json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(listed["gateways"][0]["status"], "revoked");
+        assert_eq!(
+            listed["gateways"][0]["online"], false,
+            "a retired hub is never shown as online"
+        );
+
+        // Revoking again reports that no active credential is left.
+        assert_eq!(
+            customer_json_request(
+                &app,
+                Method::DELETE,
+                "/api/customer/gateways/LEAKED-HUB-01",
+                headers,
+                json!({}),
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn signed_out_writes_stay_in_the_open_workspace() {
         let mut state = test_state(true, None, None);
         state.allowed_origins = vec!["https://app.example.test".to_string()];
@@ -7083,6 +7327,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_locked_document_packet_is_accepted_without_a_sequence_or_schema() {
+        let state = test_state(false, None, None);
+        let app = Router::new().nest("/api", api_router(state));
+        // The handover's "shared JSON payload schema": a flat snake_case object,
+        // no schemaVersion, seq, hubId or gateway envelope.
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            HeaderMap::new(),
+            json!({
+                "batch_id": BATCH_ID,
+                "crop_mode": "MODE_COPRA",
+                "node_id": "SH-NODE-14",
+                "zone": "ZONE_B_BOTTOM",
+                "timestamp_epoch": 1_763_971_200,
+                "sht4x_temp_c": 33.4,
+                "sht4x_rh_pct": 81.2,
+                "cap_pads_raw": [18, 64, 62, 19],
+                "dielectric_est_er": 6.85,
+                "emc_dry_basis_pct": 14.92,
+                "emc_wet_basis_pct": 12.98,
+                "clock_hours_remaining": 4.5,
+                "status_color": "RED",
+                "find_me_active": true,
+                "battery_v": 3.24,
+                "batch_sha256_chain": "8f3c-a91e"
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = response_json(response).await;
+        assert_eq!(body["accepted"], 1);
+        assert_eq!(body["stored"], 1);
+        assert_eq!(body["schemaVersion"], 1);
+
+        let response = public_get(&app, &format!("/api/batches/{BATCH_ID}/readings?limit=5")).await;
+        let readings = response_json(response).await;
+        let series = readings["series"]
+            .as_array()
+            .expect("series array")
+            .iter()
+            .find(|item| item["nodeId"] == "SH-NODE-14")
+            .expect("the off-lattice node is stored");
+        assert_eq!(series["points"][0]["moistureWetBasisPct"], json!(12.98));
+        assert_eq!(series["points"][0]["riskLevel"], "CRITICAL");
+    }
+
+    #[tokio::test]
     async fn demo_ingest_uses_server_time_when_the_hub_clock_is_unsynced() {
         let state = test_state(false, Some("gateway-secret"), Some("admin-secret"));
         let app = Router::new().nest("/api", api_router(state.clone()));
@@ -7350,6 +7643,171 @@ mod tests {
         assert_eq!(series[0]["points"][0]["moistureWetBasisPct"], json!(13.2));
         assert_eq!(body["digest"].as_str().map(str::len), Some(64));
     }
+
+    /// The document's hub sketch prints one flat JSON line per sphere. The
+    /// website must show it live without pretending it is the demo batch.
+    #[tokio::test]
+    async fn a_hub_serial_bridge_streams_packets_into_the_live_yard() {
+        let state = test_state(false, None, None);
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let packet = json!({
+            "node_id": "SH-01",
+            "seq": 4,
+            "temp_c": 29.9,
+            "rh_pct": 86.4,
+            "moisture_wb": 13.9,
+            "rssi_drop_db": 0.0,
+            "hub_rssi": -46,
+            "active_pads": 1,
+            "risk_level": "RISK"
+        });
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/telemetry",
+            HeaderMap::new(),
+            packet.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = response_json(response).await;
+        assert_eq!(stored["node"]["nodeId"], "SH-01");
+        assert_eq!(stored["node"]["latest"]["moistureWetBasisPct"], json!(13.9));
+        let distance = stored["node"]["distanceM"]
+            .as_f64()
+            .expect("a hub RSSI value yields a distance estimate");
+        assert!(
+            (1.0..3.0).contains(&distance),
+            "-46 dBm should read about 1.7 m, got {distance}"
+        );
+
+        let response = public_get(&app, "/api/heap/live").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let live = response_json(response).await;
+        assert_eq!(live["nodes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["totem"]["color"], "ORANGE");
+        assert_eq!(live["totem"]["alertNodes"], json!(["SH-01"]));
+        assert_eq!(live["staleAfterMs"], json!(10_000));
+        assert_eq!(live["nodes"][0]["stale"], false);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/telemetry",
+            HeaderMap::new(),
+            json!({
+                "node_id": "SH-02",
+                "temp_c": 31.2,
+                "rh_pct": 90.0,
+                "moisture_wb": 17.4,
+                "hub_rssi": -58,
+                "risk_level": "CRITICAL"
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let response = public_get(&app, "/api/heap/state").await;
+        let state_body = response_json(response).await;
+        assert_eq!(state_body["totem"]["color"], "RED");
+        assert_eq!(
+            state_body["bonds"].as_array().map(Vec::len),
+            Some(1),
+            "two live spheres share one radio bond"
+        );
+
+        // A command queued on the page is what the physical bridge writes back.
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/ping",
+            HeaderMap::new(),
+            json!({ "nodeId": "SH-01" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = public_get(&app, "/api/heap/state").await;
+        assert_eq!(
+            response_json(response).await["pendingPing"]["nodeId"],
+            "SH-01"
+        );
+
+        // Live packets are a separate stream: the demo batch is untouched, so
+        // the yard never claims these spheres are its planned positions.
+        let response = public_get(&app, &format!("/api/batches/{BATCH_ID}")).await;
+        let demo = response_json(response).await;
+        assert_eq!(demo["collection"]["detected"], 0);
+
+        // The same packets are stored reports, so the Record view, the
+        // sparkline and the process record read exactly what the hub sent.
+        let response = public_get(&app, &format!("/api/batches/{BATCH_ID}/readings?limit=5")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let readings = response_json(response).await;
+        let series = readings["series"].as_array().expect("series array");
+        let sh01 = series
+            .iter()
+            .find(|item| item["nodeId"] == "SH-01")
+            .expect("SH-01 is a stored series");
+        let sh02 = series
+            .iter()
+            .find(|item| item["nodeId"] == "SH-02")
+            .expect("SH-02 is a stored series");
+        assert_eq!(sh01["points"][0]["moistureWetBasisPct"], json!(13.9));
+        assert_eq!(sh02["points"][0]["moistureWetBasisPct"], json!(17.4));
+        assert_eq!(sh02["points"][0]["riskLevel"], "CRITICAL");
+        assert_eq!(readings["digest"].as_str().map(str::len), Some(64));
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/telemetry",
+            HeaderMap::new(),
+            json!({ "node_id": "SH-01", "temp_c": 300.0, "risk_level": "NORMAL" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_token_protected_deployment_refuses_bridge_packets_until_signed() {
+        let state = test_state(false, Some("bridge-secret"), None);
+        let app = Router::new().nest("/api", api_router(state));
+        let packet = json!({ "node_id": "SH-01", "moisture_wb": 13.9, "risk_level": "RISK" });
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/telemetry",
+            HeaderMap::new(),
+            packet.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-safeheap-token",
+            HeaderValue::from_static("bridge-secret"),
+        );
+        let response =
+            customer_json_request(&app, Method::POST, "/api/heap/telemetry", headers, packet).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/ping",
+            HeaderMap::new(),
+            json!({ "nodeId": "SH-01" }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a command to hardware must need the same token as telemetry"
+        );
+    }
 }
 
 async fn close_batch(
@@ -7440,6 +7898,182 @@ fn spawn_realert_watchdog(state: AppState) {
     });
 }
 
+/// A live packet names only a hardware ID. If that ID is registered in the open
+/// workspace, store the packet against each matching batch and mark the sphere
+/// as reporting, which is what fills the Hardware screen's table. Scoped to the
+/// open workspace: the serial route has no session, so it must never write into
+/// a real customer tenant's batch.
+async fn record_live_for_open_spheres(
+    state: &AppState,
+    hardware_id: &str,
+    seq: u64,
+    telemetry: heap::SensorTelemetry,
+    received_at_ms: i64,
+) -> Result<(), ApiError> {
+    let store = state.customer_store();
+    let spheres = store
+        .customer_spheres_by_hardware(&state.open_tenant, hardware_id)
+        .await?;
+    for sphere in spheres {
+        store
+            .store_customer_reading(
+                &state.open_tenant,
+                &sphere.batch_id,
+                hardware_id,
+                hardware_id,
+                None,
+                seq,
+                telemetry.clone(),
+                received_at_ms,
+            )
+            .await?;
+        store
+            .mark_reporting(
+                &state.open_tenant,
+                &sphere.batch_id,
+                &[(hardware_id.to_string(), received_at_ms)],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// One flat packet from a hub's USB serial bridge. The bridge forwards the
+/// line the hub firmware prints, so the firmware contract and this route stay
+/// the same shape (`node_id`, `temp_c`, `hub_rssi`, ...).
+async fn live_telemetry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(packet): Json<live::LivePacket>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !state.ingest_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid sensor gateway token",
+        ));
+    }
+    packet
+        .validate()
+        .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+    let node_id = packet.node_id.trim().to_string();
+    // A hub that omits `seq` still needs a unique row, or every Mongo upsert
+    // would collapse onto the first packet.
+    let now_ms = heap::now_ms();
+    let seq = packet.seq.unwrap_or(now_ms as u64);
+    let telemetry = heap::SensorTelemetry {
+        hardware_id: Some(node_id.clone()),
+        temperature_c: packet.temp_c,
+        humidity_pct: packet.rh_pct,
+        moisture_wet_basis_pct: packet.moisture_wb,
+        battery_v: packet.battery_v,
+        rssi_dbm: packet.hub_rssi,
+        captured_at_epoch_ms: packet.captured_at_ms,
+        risk_level: Some(packet.risk_level),
+        ..heap::SensorTelemetry::default()
+    };
+    let node = state.live()?.ingest(packet, now_ms);
+
+    // The same packet is a stored report, so the process record, the trend and
+    // the certificate read it rather than only the demo batch's rows.
+    {
+        let mut runtime = state.heap()?;
+        heap::record_live_reading(&mut runtime, &node_id, seq, telemetry.clone(), now_ms);
+    }
+    // A registered sphere shows the same packet in its batch table. A failure
+    // here is logged, not returned: the live yard already has the packet.
+    if let Err(_err) =
+        record_live_for_open_spheres(&state, &node_id, seq, telemetry.clone(), now_ms).await
+    {
+        tracing::warn!(node_id = %node_id, "could not link live packet to a registered sphere");
+    }
+    if let Some(database) = &state.mongo {
+        if let Err(err) = database
+            .store_reading(
+                BATCH_ID, "demo", &node_id, &node_id, None, seq, telemetry, now_ms,
+            )
+            .await
+        {
+            tracing::warn!(error = %err, node_id = %node_id, "could not store live packet in MongoDB");
+        }
+    }
+    // The yard already has the packet, so a failed snapshot write must not make
+    // the bridge resend it.
+    if let Err(err) = state.persist().await {
+        tracing::warn!(?err, node_id = %node_id, "could not persist live hub packet");
+    }
+    tracing::info!(node_id = %node.node_id, stale = node.stale, "received live hub packet");
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "node": node,
+            "staleAfterMs": live::STALE_AFTER_MS,
+            "serverTimeMs": now_ms,
+        })),
+    ))
+}
+
+async fn live_yard(State(state): State<AppState>) -> Result<Json<live::LiveYardView>, ApiError> {
+    Ok(Json(state.live()?.view(heap::now_ms())))
+}
+
+/// Solve one anchor-free neighbour round and move the live yard onto the fix.
+/// The USB bridge posts the hub's `neighbors` line here; the ingest token is
+/// the same shared credential the bridge already uses for telemetry.
+async fn mesh_round(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<mesh::MeshRoundRequest>,
+) -> Result<Json<mesh::MeshSolution>, ApiError> {
+    if !state.ingest_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid sensor gateway token",
+        ));
+    }
+    let solution =
+        mesh::solve(&payload).map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+    state.live()?.apply_mesh(&solution);
+    Ok(Json(solution))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LivePingRequest {
+    #[serde(alias = "node_id")]
+    node_id: String,
+}
+
+/// Queue a find-me ping for the bridge to write to the hub's serial port. It
+/// is readable for a few seconds and then expires.
+async fn live_ping(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LivePingRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !state.ingest_authorized(&headers) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid sensor gateway token",
+        ));
+    }
+    if !live::valid_node_id(&body.node_id) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "nodeId is not a valid sphere id",
+        ));
+    }
+    let ping = state.live()?.request_ping(&body.node_id, heap::now_ms());
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "nodeId": ping.node_id,
+            "requestedAtMs": ping.requested_at_ms,
+        })),
+    ))
+}
+
 fn api_router(state: AppState) -> Router {
     let mut api = Router::new()
         .route("/health", get(health))
@@ -7459,10 +8093,20 @@ fn api_router(state: AppState) -> Router {
         .route("/batches/{id}", get(get_batch))
         .route("/batches/{id}/readings", get(get_batch_readings))
         .route("/ingest", post(ingest))
+        .route("/heap/telemetry", post(live_telemetry))
+        .route("/mesh-round", post(mesh_round))
+        .route("/heap/live", get(live_yard))
+        // The USB bridge polls this for the physical totem and a pending ping.
+        .route("/heap/state", get(live_yard))
+        .route("/heap/ping", post(live_ping))
         .route("/gateway/heartbeat", post(gateway_heartbeat))
         .route(
             "/customer/gateways",
             get(list_customer_gateways).post(create_customer_gateway),
+        )
+        .route(
+            "/customer/gateways/{hubId}",
+            delete(revoke_workspace_gateway),
         )
         .route(
             "/customer/batches",

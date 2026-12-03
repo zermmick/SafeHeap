@@ -105,7 +105,7 @@ export default function WorkerView({
   const alertCount = totem.activeAlertNodes.length;
   const headline =
     node.simulated
-      ? "Demo alert preview"
+      ? "Simulated alert preview"
       : status === "unknown"
       ? "Waiting for sensor data"
       : totem.color === "RED"

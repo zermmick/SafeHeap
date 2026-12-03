@@ -2895,6 +2895,35 @@ td small {
   color: var(--ink-2);
 }
 
+.cert-status.signed {
+  border-left-color: var(--green);
+  background: var(--green-wash);
+}
+
+.sig-badge {
+  display: inline-block;
+  width: fit-content;
+  margin-top: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.sig-badge.valid {
+  border: 1px solid #a9d3b7;
+  background: #dff0e4;
+  color: #1c5c37;
+}
+
+.sig-badge.invalid {
+  border: 1px solid #e3b1b1;
+  background: var(--red-wash);
+  color: #7a1d1d;
+}
+
 .cert-foot {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3683,7 +3712,12 @@ td small {
 }
 
 .hw-hubs table {
-  min-width: 620px;
+  min-width: 720px;
+}
+
+.hub-revoke-actions {
+  display: flex;
+  gap: 6px;
 }
 
 .hw-hubs .table-wrap {
@@ -4425,4 +4459,144 @@ td small {
   display: flex;
   gap: 8px;
   margin-bottom: 6px;
+}
+
+/* Live hub stream ----------------------------------------------------------
+   The physical yard: one card per sphere the hub forwarded, plus the radio
+   bond between them. Same paper, ink and mono figures as the plan lattice. */
+.live-panel .live-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.live-node {
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--rule-strong);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  padding: 11px 12px 10px;
+}
+
+.live-node.stable {
+  border-left-color: var(--green);
+}
+
+.live-node.risk {
+  border-left-color: var(--amber);
+  background: var(--amber-wash);
+}
+
+.live-node.critical {
+  border-left-color: var(--red);
+  background: var(--red-wash);
+}
+
+.live-node.stale {
+  border-left-style: dashed;
+  border-left-color: var(--muted-2);
+  background: var(--surface-3);
+}
+
+.live-node header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-node header strong {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+}
+
+.live-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin: 10px 0;
+}
+
+.live-grid div {
+  min-width: 0;
+}
+
+.live-grid dt {
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.live-grid dd {
+  margin: 2px 0 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.live-spark {
+  margin: 2px 0 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+}
+
+.live-spark .spark {
+  margin: 6px 0 2px;
+}
+
+.live-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.live-actions .fineprint {
+  margin: 0;
+}
+
+.live-bonds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.live-bond {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  color: var(--ink-2);
+  background: var(--surface-2);
+}
+
+.live-bond.watch {
+  color: var(--amber);
+  border-color: var(--amber);
+  background: var(--amber-wash);
+}
+
+.live-bond.alert {
+  color: var(--red);
+  border-color: var(--red);
+  background: var(--red-wash);
+}
+
+.layer-switch.live-switch {
+  margin-bottom: 2px;
+}
+
+@media (max-width: 520px) {
+  .live-actions {
+    flex-wrap: wrap;
+  }
+
+  .live-actions .btn {
+    width: 100%;
+  }
 }

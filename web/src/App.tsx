@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import {
   collectNode,
   fetchBatch,
+  fetchLiveYard,
   fetchReadingHistory,
   health,
   listBatches,
+  pingLiveNode,
   pingNode,
   rakeNode,
   runDemo,
@@ -12,7 +14,7 @@ import {
   type BatchSummary,
   type DemoAction,
 } from "./api";
-import type { CollectionSource, Mode, ReadingHistory } from "./data";
+import type { CollectionSource, LiveYard, Mode, ReadingHistory } from "./data";
 import YardView from "./components/YardView";
 import WorkerView, { type PingFlash } from "./components/WorkerView";
 import ExporterView from "./components/ExporterView";
@@ -53,6 +55,10 @@ export default function App() {
   const [certOpen, setCertOpen] = useState(false);
   const [data, setData] = useState<BatchResponse | null>(null);
   const [history, setHistory] = useState<ReadingHistory | null>(null);
+  // Packets a hub bridge forwards straight from the hardware. Empty until the
+  // bridge posts one, which is what switches the yard from plan to live.
+  const [live, setLive] = useState<LiveYard | null>(null);
+  const [livePingBusy, setLivePingBusy] = useState(false);
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [batchId, setBatchId] = useState("");
   const knownBatchIds = useRef<Set<string>>(new Set());
@@ -226,6 +232,33 @@ export default function App() {
     };
   }, [batchId]);
 
+  // The live stream is small and changes every couple of seconds, so poll it
+  // faster than the stored batch and keep it out of the batch request path.
+  useEffect(() => {
+    const controller = new AbortController();
+    const load = () => {
+      fetchLiveYard(controller.signal)
+        .then(setLive)
+        .catch(() => {
+          // A dead API already shows in the connection pill; live data must not
+          // blank the plan lattice.
+        });
+    };
+    // A background tab throttles its timers, so refresh the moment the visitor
+    // comes back to the yard instead of showing a minute-old packet.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    load();
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(load, 2_000);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
+  }, []);
+
   // Returning from the Hardware tab should show a batch created there.
   useEffect(() => {
     if (tab !== "yard") return;
@@ -268,6 +301,18 @@ export default function App() {
       setAttempt((n) => n + 1);
     } finally {
       setDemoBusy(false);
+    }
+  }
+
+  async function handleLivePing(nodeId: string) {
+    setLivePingBusy(true);
+    try {
+      await pingLiveNode(nodeId);
+      setLive(await fetchLiveYard());
+    } catch {
+      setError("The find-me ping could not reach the API");
+    } finally {
+      setLivePingBusy(false);
     }
   }
 
@@ -504,6 +549,9 @@ export default function App() {
                 mesh={data.mesh}
                 history={history}
                 updatedAt={updatedAt}
+                live={live}
+                onLivePing={handleLivePing}
+                livePingBusy={livePingBusy}
                 demoEnabled={demoEnabled}
                 mode={mode}
                 risk={data.risk}
@@ -574,6 +622,7 @@ export default function App() {
           mode={mode}
           risk={data.risk}
           digest={history?.digest ?? null}
+          history={history}
           onClose={() => setCertOpen(false)}
         />
       )}

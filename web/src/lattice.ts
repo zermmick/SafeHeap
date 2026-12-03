@@ -1,4 +1,4 @@
-import type { SphereNode } from "./data";
+import type { LiveBond, LiveNode, SphereNode } from "./data";
 
 /**
  * Lattice helpers live outside the 3D module so the yard, worker and record
@@ -27,12 +27,39 @@ export function nodeState(node: SphereNode): NodeState {
   return "unknown";
 }
 
+/**
+ * The rods a freshly solved heap has earned: one per pair of spheres that
+ * actually heard each other. `latticeBonds` connects plan indices; this
+ * connects radio links, so a moved sphere detaches and re-links on screen.
+ * Tone uses link budget, because the hub does not upload a per-pair baseline.
+ */
+export function meshBonds(nodes: LiveNode[]): LiveBond[] {
+  const known = new Map(nodes.map((node) => [node.nodeId, node]));
+  const seen = new Set<string>();
+  const bonds: LiveBond[] = [];
+  for (const node of nodes) {
+    for (const neighbour of node.neighbors ?? []) {
+      if (!known.has(neighbour.label)) continue;
+      const key = [node.nodeId, neighbour.label].sort().join("::");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      bonds.push({
+        from: node.nodeId,
+        to: neighbour.label,
+        rssiDropDb: null,
+        tone: neighbour.rssi <= -75 ? "alert" : neighbour.rssi <= -65 ? "watch" : "ok",
+      });
+    }
+  }
+  return bonds;
+}
+
 export function nodeWord(node: SphereNode): string {
   const state = nodeState(node);
   if (node.simulated) {
-    if (state === "stable") return "Demo sample";
-    if (state === "drying") return "Demo rake recorded";
-    return state === "critical" ? "Demo critical" : "Demo watch";
+    if (state === "stable") return "Simulated reading";
+    if (state === "drying") return "Simulated rake";
+    return state === "critical" ? "Simulated critical" : "Simulated watch";
   }
   if (state === "stable") return "Within prototype band";
   if (state === "unknown") return "Awaiting moisture";

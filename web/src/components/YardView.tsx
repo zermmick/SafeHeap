@@ -6,6 +6,8 @@ import {
   type CollectionSource,
   type CollectionSummary,
   type GatewayState,
+  type LiveNode,
+  type LiveYard,
   type MeshGeometry,
   type Mode,
   type ReadingHistory,
@@ -14,8 +16,9 @@ import {
   type Zone,
 } from "../data";
 import type { BatchSummary, DemoAction } from "../api";
-import { nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "../lattice";
+import { meshBonds, nodeLayer, nodeState, nodeWord, type Layer, type NodeState } from "../lattice";
 import DemoPanel from "./DemoPanel";
+import LiveHardwarePanel from "./LiveHardwarePanel";
 import RecoveryPanel from "./RecoveryPanel";
 import Sparkline from "./Sparkline";
 
@@ -37,6 +40,9 @@ interface Props {
   mesh: MeshGeometry;
   history: ReadingHistory | null;
   updatedAt: number | null;
+  live: LiveYard | null;
+  onLivePing: (nodeId: string) => void;
+  livePingBusy: boolean;
   demoEnabled: boolean;
   mode: Mode;
   risk: number | null;
@@ -69,6 +75,13 @@ const LEGEND: Array<{ state: NodeState; label: string; color: string }> = [
   { state: "drying", label: "Raked · drying", color: "#6e560b" },
 ];
 
+const LIVE_LEGEND: Array<{ label: string; color: string }> = [
+  { label: "Within prototype band", color: "#2b6a4f" },
+  { label: "Watch line", color: "#8e5b0b" },
+  { label: "Critical line", color: "#96291f" },
+  { label: "Stale packet", color: "#6c726b" },
+];
+
 const STATE_TONE: Record<NodeState, string> = {
   unknown: "unknown",
   stable: "green",
@@ -79,7 +92,7 @@ const STATE_TONE: Record<NodeState, string> = {
 
 function nodeAction(node: SphereNode, mode: Mode): string {
   const state = nodeState(node);
-  if (node.simulated) return "Demo-only moisture value. This is not a sensor reading and does not represent the physical heap.";
+  if (node.simulated) return "Simulated moisture value. This is not a sensor reading and does not represent the physical heap.";
   if (state === "unknown") return "No calibrated moisture reading has reached the API for this position yet.";
   if (state === "stable") return "The latest reported moisture is inside the prototype target band. The next report depends on hub firmware.";
   if (state === "drying") {
@@ -116,6 +129,9 @@ export default function YardView({
   mesh,
   history,
   updatedAt,
+  live,
+  onLivePing,
+  livePingBusy,
   demoEnabled,
   mode,
   risk,
@@ -130,6 +146,27 @@ export default function YardView({
   onResetCollection,
 }: Props) {
   const [layer, setLayer] = useState<Layer>("all");
+  // The physical yard takes over as soon as the hub forwards a packet; the
+  // plan lattice stays one click away for the configured layout.
+  const [yardView, setYardView] = useState<"live" | "plan">("live");
+  // Solved radio links replace the plan's neighbour lines once a mesh round
+  // has placed at least one sphere; the plan drawing stays one click away.
+  const [bondMode, setBondMode] = useState<"discovered" | "assigned">("discovered");
+  const liveNodes = live?.nodes ?? [];
+  const meshFixed = liveNodes.filter((node) => node.posSource === "mesh").length;
+  const meshLinks = live && meshFixed > 0 ? meshBonds(live.nodes).length : 0;
+  const liveActive = liveNodes.length > 0;
+  const showLive = liveActive && yardView === "live";
+  const showPlan = !showLive;
+  const liveStale = liveNodes.filter((node) => node.stale).length;
+  const liveCritical = liveNodes.filter((node) => !node.stale && node.latest.riskLevel === "CRITICAL");
+  const liveRisky = liveNodes.filter((node) => !node.stale && node.latest.riskLevel === "RISK");
+  const liveWettest = liveNodes.reduce<LiveNode | null>((best, node) => {
+    const value = node.latest.moistureWetBasisPct;
+    if (value == null) return best;
+    const bestValue = best?.latest.moistureWetBasisPct;
+    return bestValue == null || value > bestValue ? node : best;
+  }, null);
   const reported = nodes.filter((n) => n.detected).length;
   const moistureReported = nodes.filter((n) => n.detected && n.telemetry?.moistureWetBasisPct != null).length;
   // The one number a judge should read first: the wettest position actually
@@ -148,10 +185,15 @@ export default function YardView({
   const risky = nodes.filter((n) => (n.detected || n.simulated) && n.riskLevel === "RISK" && !n.raked);
   const drying = nodes.filter((n) => n.raked);
   const alertZones = [...new Set([...critical, ...risky].map((n) => n.zone))];
-  const tone = waitingForMoisture ? "watch" : totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "watch" : "ok";
+  const liveTone = !live ? "watch" : live.totem.color === "RED" ? "red" : live.totem.color === "ORANGE" ? "watch" : "ok";
+  const tone = showLive
+    ? liveStale === liveNodes.length
+      ? "watch"
+      : liveTone
+    : waitingForMoisture ? "watch" : totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "watch" : "ok";
   const riskTone = risk == null ? "unknown" : risk >= 65 ? "red" : risk >= 35 ? "amber" : "green";
 
-  const activeNode = selected ? nodes.find((n) => n.id === selected) ?? null : null;
+  const activeNode = showPlan && selected ? (nodes.find((n) => n.id === selected) ?? null) : null;
   // A projected batch keys its readings by hardware ID while the lattice keys
   // the sphere by slot, so match either one.
   const activeSeries = activeNode
@@ -202,17 +244,33 @@ export default function YardView({
           ? `${drying.length} spheres raked and drying — alerts paused`
           : `${reported} positions have reported · no reading crosses the prototype moisture lines`;
 
+  const liveBannerTitle = !live
+    ? ""
+    : liveStale === liveNodes.length
+      ? "Live hub packets have stopped"
+      : liveCritical.length
+        ? `Live critical reading in ${liveCritical.map((node) => node.nodeId).join(", ")}`
+        : liveRisky.length
+          ? `${liveRisky.length} live reading${liveRisky.length === 1 ? "" : "s"} cross the prototype watch line`
+          : `${liveNodes.length} live sphere${liveNodes.length === 1 ? "" : "s"} inside the prototype band`;
+
+  const liveBannerBody = !live
+    ? ""
+    : liveStale === liveNodes.length
+      ? `No packet for more than ${Math.round(live.staleAfterMs / 1000)} seconds. Each sphere keeps its last position with a grey dashed ring; check the hub's serial bridge.`
+      : `Forwarded from the hub ${timeSince(live.lastPacketMs).toLowerCase()}. ${liveStale ? `${liveStale} of ${liveNodes.length} spheres are stale. ` : ""}Positions are estimated from hub RSSI, not surveyed.`;
+
   const bannerBody = waitingForHardware
     ? "The API is connected, but it has received no sphere telemetry. Environmental values shown in this prototype are sample data."
     : waitingForMoisture
       ? "Packets have reached the API, but no moisture values are available. No moisture status can be calculated yet."
     : critical.length
       ? critical[0].simulated
-        ? `Demo-only moisture value in ${critical[0].zone}. The physical totem and siren are not connected.`
+        ? `Simulated moisture value in ${critical[0].zone}. The physical totem and siren are not connected.`
         : `${critical[0].moisture?.toFixed(1) ?? "A reading"}% wb reported in ${critical[0].zone}. This is a dashboard alert; the physical totem and siren are not connected.`
       : risky.length
         ? risky[0].simulated
-          ? "Demo-only moisture simulation. No sensor value or physical yard alert is present."
+          ? "Simulated moisture only. No sensor value or physical yard alert is present."
           : "A reported reading crosses the prototype watch line. Physical yard alerts are not connected; verify the reading locally."
         : drying.length
           ? "Rake actions are recorded in the dashboard. Verify heap turning and follow-up readings in the field."
@@ -227,8 +285,9 @@ export default function YardView({
           </p>
           <h1>See which part of the heap is drying too slowly.</h1>
           <p className="lede">
-            {nodes.length} planned slots in a {gridDims} grid, at three depths (12, 35 and 75 cm). Each slot shows its
-            last reported reading; a slot that has not reported stays empty.
+            {showLive
+              ? `${liveNodes.length} sphere${liveNodes.length === 1 ? " is" : "s are"} streaming from the hub. ${meshFixed > 0 ? "Positions come from the last solved radio round; low-confidence fixes are drawn as soft halos." : "Positions are estimated from hub signal strength."} A sphere silent for ${Math.round((live?.staleAfterMs ?? 10_000) / 1000)} s keeps its place with a grey dashed ring.`
+              : `${nodes.length} planned slots in a ${gridDims} grid, at three depths (12, 35 and 75 cm). Each slot shows its last reported reading; a slot that has not reported stays empty.`}
           </p>
         </div>
         <div className="head-meta">
@@ -250,12 +309,15 @@ export default function YardView({
             <span className="batch-chip">{batch.id}</span>
           )}
           <span className="muted">
-            {collection.detected} reported
-            {wettestValue != null && wettest
-              ? ` · wettest ${wettestValue.toFixed(1)}% wb in ${wettest.id}`
-              : ""}
-            {" · "}
-            {collection.collected} collected · {collection.left} uncollected
+            {showLive ? `${liveNodes.length} live spheres` : `${collection.detected} reported`}
+            {showLive
+              ? liveWettest?.latest.moistureWetBasisPct != null
+                ? ` · wettest ${liveWettest.latest.moistureWetBasisPct.toFixed(1)}% wb in ${liveWettest.nodeId}`
+                : ""
+              : wettestValue != null && wettest
+                ? ` · wettest ${wettestValue.toFixed(1)}% wb in ${wettest.id}`
+                : ""}
+            {showLive ? "" : ` · ${collection.collected} collected · ${collection.left} uncollected`}
           </span>
         </div>
       </div>
@@ -263,10 +325,12 @@ export default function YardView({
       <div className={`banner ${tone}`} role="status">
         <span className="banner-mark" aria-hidden="true" />
         <div className="banner-text">
-          <strong>{bannerTitle}</strong>
-          <span>{bannerBody}</span>
+          <strong>{showLive ? liveBannerTitle : bannerTitle}</strong>
+          <span>{showLive ? liveBannerBody : bannerBody}</span>
         </div>
-        {alertZones.length ? (
+        {showLive ? (
+          <span className="banner-note">Live hub · {liveNodes.length} spheres</span>
+        ) : alertZones.length ? (
           <button className="btn btn-ghost light" onClick={() => onSelect([...critical, ...risky][0].id)}>
             Show {[...critical, ...risky][0].id}
           </button>
@@ -281,38 +345,93 @@ export default function YardView({
         <section className="panel zone-panel" aria-label="3D crystal lattice">
           <div className="panel-head">
             <div>
-              <h2>Yard lattice</h2>
+              <h2>{showLive ? "Live yard" : "Yard lattice"}</h2>
               <p>
-                Planned host {mesh.hostId} · {(mesh.pitchM * 100).toFixed(0)} cm pitch · {gridDims} grid · tap a
-                sphere to inspect
+                {showLive
+                  ? `Hub at the origin · ${liveNodes.length} spheres · dashed links are radio bonds, not wire`
+                  : `Planned host ${mesh.hostId} · ${(mesh.pitchM * 100).toFixed(0)} cm pitch · ${gridDims} grid · tap a sphere to inspect`}
               </p>
             </div>
           </div>
           <div className="legend legend-row">
-            {LEGEND.map((item) => (
-              <span key={item.state} className="legend-item">
-                <i className="legend-dot" style={{ background: item.color }} /> {item.label}
-              </span>
-            ))}
+            {showLive
+              ? LIVE_LEGEND.map((item) => (
+                  <span key={item.label} className="legend-item">
+                    <i className="legend-dot" style={{ background: item.color }} /> {item.label}
+                  </span>
+                ))
+              : LEGEND.map((item) => (
+                  <span key={item.state} className="legend-item">
+                    <i className="legend-dot" style={{ background: item.color }} /> {item.label}
+                  </span>
+                ))}
           </div>
 
-          <div className="layer-switch" role="group" aria-label="Depth layer">
-            {layers.map((item) => (
+          {liveActive && (
+            <div className="layer-switch live-switch" role="group" aria-label="Yard source">
               <button
-                key={item.id}
-                className={layer === item.id ? "active" : ""}
-                onClick={() => changeLayer(item.id)}
-                aria-pressed={layer === item.id}
+                className={yardView === "live" ? "active" : ""}
+                onClick={() => setYardView("live")}
+                aria-pressed={yardView === "live"}
               >
-                {item.label}
-                <small>{item.hint}</small>
+                Live hardware
+                <small>{liveNodes.length} spheres · hub RSSI</small>
               </button>
-            ))}
-          </div>
+              <button
+                className={yardView === "plan" ? "active" : ""}
+                onClick={() => setYardView("plan")}
+                aria-pressed={yardView === "plan"}
+              >
+                Plan lattice
+                <small>{nodes.length} planned slots</small>
+              </button>
+            </div>
+          )}
+
+          {showLive && meshFixed > 0 && (
+            <div className="layer-switch bond-switch" role="group" aria-label="Link source">
+              <button
+                className={bondMode === "discovered" ? "active" : ""}
+                onClick={() => setBondMode("discovered")}
+                aria-pressed={bondMode === "discovered"}
+              >
+                Discovered links
+                <small>{meshLinks} solved radio links</small>
+              </button>
+              <button
+                className={bondMode === "assigned" ? "active" : ""}
+                onClick={() => setBondMode("assigned")}
+                aria-pressed={bondMode === "assigned"}
+              >
+                Assigned links
+                <small>{live?.bonds.length ?? 0} plan neighbours</small>
+              </button>
+            </div>
+          )}
+
+          {!showLive && (
+            <div className="layer-switch" role="group" aria-label="Depth layer">
+              {layers.map((item) => (
+                <button
+                  key={item.id}
+                  className={layer === item.id ? "active" : ""}
+                  onClick={() => changeLayer(item.id)}
+                  aria-pressed={layer === item.id}
+                >
+                  {item.label}
+                  <small>{item.hint}</small>
+                </button>
+              ))}
+            </div>
+          )}
 
           <div
             className="yard-canvas"
-            aria-label={`3D lattice with ${visibleZones} zones and ${visible.length} spheres`}
+            aria-label={
+              showLive
+                ? `Live yard with ${liveNodes.length} spheres around the hub`
+                : `3D lattice with ${visibleZones} zones and ${visible.length} spheres`
+            }
           >
             <Suspense fallback={<div className="lattice-fallback">Building the 3D yard…</div>}>
               <CrystalLattice
@@ -324,10 +443,17 @@ export default function YardView({
                 layer={layer}
                 pingedId={null}
                 pingAt={null}
+                live={showLive ? live : null}
+                showPlan={showPlan}
+                bondMode={bondMode}
               />
             </Suspense>
             <span className="canvas-hint">
-              {activeNode ? "Drag to look around · tap the sphere again or press Esc to go back" : "Drag to orbit · tap a sphere to zoom in"}
+              {showLive
+                ? "Drag to orbit · positions follow the solved radio links"
+                : activeNode
+                  ? "Drag to look around · tap the sphere again or press Esc to go back"
+                  : "Drag to orbit · tap a sphere to zoom in"}
             </span>
             {activeNode && (
               <div className={`inspect-hud ${STATE_TONE[activeState]}`} role="dialog" aria-label={`Inspecting sphere ${activeNode.id}`}>
@@ -364,13 +490,27 @@ export default function YardView({
 
           <div className="scene-caption">
             <span>
-              {visible.length} spheres · {visibleZones} zones · {layers.find((l) => l.id === layer)?.label}
+              {showLive
+                ? meshFixed > 0
+                  ? `${liveNodes.length} live spheres · ${meshFixed} mesh fix${meshFixed === 1 ? "" : "es"} · ${live?.localizationErrorM == null ? "no error yet" : `±${live.localizationErrorM.toFixed(2)} m`}${live?.wetPockets?.length ? ` · ${live.wetPockets.length} RF residual cell${live.wetPockets.length === 1 ? "" : "s"}` : ""}`
+                  : `${liveNodes.length} live spheres · ${live?.bonds.length ?? 0} radio link${(live?.bonds.length ?? 0) === 1 ? "" : "s"}`
+                : `${visible.length} spheres · ${visibleZones} zones · ${layers.find((l) => l.id === layer)?.label}`}
             </span>
-            <span>Green within prototype band · orange watch · yellow rake recorded · red prototype critical</span>
+            <span>
+              {showLive
+                ? "Green within band · amber watch · red critical · grey dashed ring = stale"
+                : "Green within prototype band · orange watch · yellow rake recorded · red prototype critical"}
+            </span>
             <span className="live-note">
-              <i className={`status-dot ${waitingForMoisture ? "WATCH" : "GREEN"}`} />
-              {waitingForHardware ? "No sensor packets" : `${moistureReported}/${collection.expected} moisture readings`}
-              {updatedAt ? ` · API synced ${Math.max(0, Math.round((Date.now() - updatedAt) / 1000))}s ago` : ""}
+              <i className={`status-dot ${showLive ? (liveStale ? "WATCH" : "GREEN") : waitingForMoisture ? "WATCH" : "GREEN"}`} />
+              {showLive
+                ? `${liveNodes.length - liveStale}/${liveNodes.length} live · ${meshFixed > 0 ? "mesh" : "assigned"} · last packet ${timeSince(live?.lastPacketMs ?? null).toLowerCase()}`
+                : waitingForHardware
+                  ? "No sensor packets"
+                  : `${moistureReported}/${collection.expected} moisture readings`}
+              {!showLive && updatedAt
+                ? ` · API synced ${Math.max(0, Math.round((Date.now() - updatedAt) / 1000))}s ago`
+                : ""}
             </span>
           </div>
 
@@ -498,6 +638,10 @@ export default function YardView({
         </section>
 
         <aside className="side">
+          {liveActive && (
+            <LiveHardwarePanel live={live} history={history} mode={mode} onPing={onLivePing} busy={livePingBusy} />
+          )}
+          {showPlan && (
           <section className="panel risk-panel" aria-label="Batch risk">
             <div className="panel-head compact">
               <div>
@@ -538,7 +682,9 @@ export default function YardView({
             </p>
             <p className="fineprint">Prototype indicator only. It is not a validated prediction of microbial growth or time to danger.</p>
           </section>
+          )}
 
+          {showPlan && (
           <RecoveryPanel
             collection={collection}
             nodes={nodes}
@@ -548,8 +694,10 @@ export default function YardView({
             onDemoCollect={onDemoCollect}
             onReset={onResetCollection}
           />
+          )}
         </aside>
 
+        {showPlan && (
         <div className="yard-lower">
           <section className="panel controls" aria-label="Demo controls">
             <h2>Demo controls</h2>
@@ -616,6 +764,7 @@ export default function YardView({
             </button>
           </section>
         </div>
+        )}
       </div>
     </div>
   );

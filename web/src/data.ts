@@ -227,6 +227,8 @@ export interface ReadingPoint {
   riskLevel: RiskLevel | null;
 }
 
+import type { SignedRecord } from "./signature";
+
 export interface ReadingSeries {
   nodeId: string;
   hardwareId: string | null;
@@ -239,6 +241,8 @@ export interface ReadingHistory {
   series: ReadingSeries[];
   /** SHA-256 over exactly these rows, in wire order. Not a signature. */
   digest: string;
+  /** Gateway ECDSA P-256 token over the digest; absent when no rows exist. */
+  signedRecord?: SignedRecord | null;
 }
 
 function csvCell(value: string | number | null): string {
@@ -269,6 +273,25 @@ export function readingsCsv(history: ReadingHistory): string {
   return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
+/** Stored series whose node id is not one of the planned lattice spheres.
+ *
+ * Live hub packets are stored under the hub's own node id, which is never a
+ * planned position, so this is the set of "hardware-only" readings that the
+ * Record view and the process record show alongside the lattice rows.
+ */
+export function hardwareOnlySeries(
+  history: ReadingHistory | null,
+  nodes: SphereNode[],
+): ReadingSeries[] {
+  if (!history) return [];
+  const known = new Set<string>();
+  for (const node of nodes) {
+    known.add(node.id);
+    if (node.deviceId) known.add(node.deviceId);
+  }
+  return history.series.filter((series) => !known.has(series.nodeId));
+}
+
 /** The recorded recovery events as CSV: one row per sphere with a collection time. */
 export function recoveryCsv(batchId: string, zones: Zone[], nodes: SphereNode[]): string {
   const rows: Array<Array<string | number | null>> = [
@@ -290,4 +313,84 @@ export function recoveryCsv(batchId: string, zones: Zone[], nodes: SphereNode[])
     ]);
   }
   return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+/** One packet from the hub, as the live bridge forwards it. */
+export interface LiveSample {
+  seq: number | null;
+  temperatureC: number | null;
+  humidityPct: number | null;
+  moistureWetBasisPct: number | null;
+  rssiDropDb: number | null;
+  hubRssiDbm: number | null;
+  activePads: number;
+  riskLevel: RiskLevel;
+  batteryV: number | null;
+  capturedAtMs: number | null;
+  atMs: number;
+}
+
+export type PositionSource = "mesh" | "assigned";
+
+/** One sphere streaming from a hub, with the position the yard draws. */
+export interface LiveNode {
+  nodeId: string;
+  /** Metres from the hub (+x east, +y up, +z north); 1 scene unit = 1 m. */
+  position: [number, number, number];
+  distanceM: number | null;
+  bearingDeg: number;
+  /** `mesh` once `/api/mesh-round` placed this node; `assigned` is the radial fallback. */
+  posSource?: PositionSource;
+  fixErrorM?: number;
+  fixConfidence?: number;
+  neighbors?: Array<{ label: string; rssi: number; bore: boolean }>;
+  smoothedRssiDbm: number | null;
+  latest: LiveSample;
+  receivedAtMs: number;
+  ageMs: number;
+  stale: boolean;
+  samples: number;
+}
+
+export type LiveBondTone = "ok" | "watch" | "alert";
+
+export interface LiveBond {
+  from: string;
+  to: string;
+  rssiDropDb: number | null;
+  tone: LiveBondTone;
+}
+
+export interface LiveTotem {
+  color: TotemColor;
+  alertActive: boolean;
+  alertNodes: string[];
+}
+
+/// One dry-pinned RF residual cell: relative excess path loss, not moisture.
+export interface WetPocket {
+  x: number;
+  z: number;
+  wetness: number;
+  links: number;
+}
+
+export interface PendingPing {
+  nodeId: string;
+  requestedAtMs: number;
+}
+
+/** `/api/heap/live` and `/api/heap/state` share this response. */
+export interface LiveYard {
+  nodes: LiveNode[];
+  bonds: LiveBond[];
+  totem: LiveTotem;
+  pendingPing: PendingPing | null;
+  staleAfterMs: number;
+  lastPacketMs: number | null;
+  /** RMS residual of the last anchor-free mesh round. */
+  localizationErrorM?: number | null;
+  /** Coarse wet-pocket residual cells; empty until a dry baseline is posted. */
+  wetPockets?: WetPocket[];
+  serverNowMs: number;
 }
