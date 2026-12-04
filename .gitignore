@@ -36,3 +36,8 @@ screenshots/
 *.pdf
 work.txt
 build_deck.py
+
+# Internal planning documents kept out of the public tree
+SafeHeap_Complete_Master_Handover_Document.txt
+SafeHeap_Project_Blueprint_and_Pitch_Guide.txt
+SafeHeap_Software_Playbook.md
