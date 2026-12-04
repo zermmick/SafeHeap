@@ -105,7 +105,7 @@ never write into another customer's batch.
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
   S["Spheres<br/>ESP32-C3"] <-->|"ESP-NOW"| H["Yard hub<br/>edge risk"]
   H <-->|"HTTPS"| API["Rust API"]
   API <--> DB[("Atlas")]
