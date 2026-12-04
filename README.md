@@ -116,11 +116,6 @@ flowchart TD
   H <-->|"HTTPS + per-hub token"| API
   API <--> DB
   API -->|"JSON"| W
-
-  style S fill:#F5F0E4,stroke:#B4552D
-  style H fill:#F5F0E4,stroke:#B4552D
-  style API fill:#F5F0E4,stroke:#1F4D3A
-  style W fill:#F5F0E4,stroke:#1F4D3A
 ```
 
 - One Rust service serves both the built website and `/api`, so the browser never
