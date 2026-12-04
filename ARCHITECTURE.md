@@ -313,5 +313,5 @@ Measure pad response against oven-dry samples for each material, document error 
 - Current Mongo collections: **server/src/mongo_store.rs**.
 - Shared prototype thresholds: **shared/thresholds.json**.
 - Deployment: **Dockerfile**, **render.yaml**, and **DEPLOYMENT.md**.
-- **SafeHeap_Software_Playbook.md** is an older planning document and recommends other cloud/database options. It must not override the running Rust + Atlas architecture.
+- Older planning material (internal playbook and hand-off documents) is not part of this repository. Where it recommended other cloud or database stacks, it must not override the running Rust + Atlas architecture.
 

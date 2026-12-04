@@ -112,7 +112,9 @@ Render's environment, never in this folder.
   certificate hashes. Local development can still use a JSON snapshot.
 - The batch and the drying curve are prototype data. The website does not yet
   calculate a validated time-to-microbial-danger estimate.
-- No login or gateway authentication is implemented. Keep the API behind a
-  trusted deployment while this remains a prototype.
+- Customer routes use OIDC login plus an operator-provisioned membership, and
+  hub uploads use per-hub enrolled credentials. There is no public signup, no
+  role model beyond an active membership, and the hosted demo enables
+  unauthenticated demo routes on purpose; see `SECURITY.md`.
 - Dielectric/EMC values are illustrative, not calibrated. The certificate is a
   mocked process record, not a laboratory aflatoxin test.
