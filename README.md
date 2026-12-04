@@ -39,14 +39,18 @@ quiet, and what the record said when the batch closed.**
 
 ## What it does
 
-- 📍 **Turns a pile into a map.** Twenty-seven planned positions on a 3 × 3 × 3
-  lattice at three depths (12, 35, 75 cm), drawn as a 3D heap you can orbit and
-  tap. A position with no data stays empty — it is never coloured "safe".
+- 📍 **Turns a pile into a map.** The dashboard models a batch as 27 planned
+  slots — three courses of 3 × 3, labelled `A1-1` … `C3-3` — drawn as a 3D heap
+  you can orbit and tap. That grid is a naming and display scheme, not a survey:
+  a real heap is not a matrix, and a slot with no reading stays empty rather than
+  being coloured "safe".
 - 🌡️ **Reports what the spheres measured.** Moisture (wet basis), temperature,
-  air humidity, battery, RSSI, contact pads and the hub's own edge risk verdict,
-  with the calibration ID and calculation version attached to every derived value.
-- 🧠 **Decides at the edge.** The hub owns the local alarm and the totem. The
-  internet is not in the safety loop; readings queue while offline and sync later.
+  air humidity, battery, RSSI, contact pads and the hub's own edge risk verdict.
+  Each stored reading keeps the calibration ID and calculation version the hub
+  sent, so a derived value can be traced back to the model that produced it.
+- 🧠 **Decides at the edge.** The hub owns the local risk call and the totem, so
+  the internet is not in the safety loop. Queuing through an outage and syncing
+  later is designed but not implemented yet.
 - 🧾 **Produces a record a buyer can check.** Closing a batch hashes its readings
   (SHA-256) and signs the record with ECDSA P-256, so verification needs a public
   key, not a shared secret.
@@ -88,7 +92,7 @@ never write into another customer's batch.
 | Area | What works | Status |
 |---|---|---|
 | Ingest | v1 + v2 payloads, dedupe on batch · device · boot · sequence | ✅ |
-| Yard view | 27-position 3D lattice, depth layers, risk bands, recovery counts | ✅ |
+| Yard view | 27-slot planned lattice, depth layers, risk bands, recovery counts | ✅ |
 | Live hardware | USB serial bridge, per-sphere latest packet, totem, neighbour bonds | ✅ |
 | Mesh | Anchor-free positioning from link loss, Tikhonov wet-pocket solve | ✅ |
 | Records | Batch close, SHA-256 readings digest, ECDSA P-256 signature, CSV export | ✅ |
@@ -119,8 +123,9 @@ flowchart TD
 - Distance comes from a log-distance model (`-40 dBm` at 1 m, exponent 2.6,
   clamped 0.4–4.5 m). It places a sphere on the floor; it never feeds the
   moisture or risk decision.
-- Wet pockets are solved on the lattice with a Tikhonov-regularised least-squares
-  fit, so one noisy sphere does not invent a pocket.
+- Wet pockets are estimated from link losses with a Tikhonov-regularised
+  least-squares fit over a small cell grid (at most 8 × 8, ridge 0.2 m²), so one
+  noisy link does not invent a pocket.
 - A sphere silent for 10 s is drawn with a grey dashed ring and stops driving the
   totem. Silence is never treated as recovery.
 
@@ -190,7 +195,7 @@ one SHT30 or DHT22, one `config.h`.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/health` | Storage backend, environment, demo-route state |
-| `GET` | `/api/batches/{id}` | Heap state, 27 positions, mesh geometry, risk bands |
+| `GET` | `/api/batches/{id}` | Heap state, 27 slots, mesh geometry, risk bands |
 | `GET` | `/api/batches/{id}/readings` | Stored readings per sphere + SHA-256 digest |
 | `POST` | `/api/ingest` | Hub upload, idempotent, v1 and v2 schemas |
 | `POST` | `/api/heap/telemetry` | Live bench packets from the serial bridge |
@@ -245,8 +250,12 @@ pings the free Render service so the demo stays awake during judging.
 
 ## Honest limits
 
-- The 27-position layout and the drying curve are prototype data. The reference
-  brief says 30; the code says 27. It is unresolved and documented in
+- **The lattice is a plan, not the heap.** 27 slots in a 3 × 3 × 3 grid is the
+  dashboard's model of a batch. Spheres fill slots in registration order and live
+  fixes come from a radio-link estimate relative to the hub, so no position is
+  surveyed and a slot ID is a label rather than a coordinate.
+- The planned layout and the drying curve are prototype data. The reference brief
+  says 30 positions; the code says 27. It is unresolved and documented in
   [`ARCHITECTURE.md`](ARCHITECTURE.md).
 - No time-to-microbial-danger estimate is shown; the API rejects that field
   rather than inventing one.
