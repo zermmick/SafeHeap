@@ -1,21 +1,43 @@
+# Secrets and local config
 .env
 .env.*
 !.env.example
-server/data/
-server/target/
-web/node_modules/
-web/dist/
-web/dev.log
-SafeHeap.zip
-CP210x_Universal_Windows_Driver/
-.freebuff/
-
-# Real Wi-Fi credentials for a ball board
 firmware/safeheap_ball/config.h
 
-# Local dev noise
+# Build output and dependencies
+server/target/
+server/data/
+web/node_modules/
+web/dist/
+**/__pycache__/
+*.pyc
+
+# Local logs
+*.log
+web/dev.log
 server/api.log
 server/ingest-test.log
 web/vite.log
+
+# Local scratch, backup copies, and zipped copies of this repository
+.agents/
+.cloud-attachments/
+.doc_review/
+.freebuff/
+*- Copy/
+*.zip
+CP210x_Universal_Windows_Driver/
+
+# Internal planning, pitch, and deck material kept outside the public tree
+render/
 screenshots/
-safeheap-project-brief-v2-post-research-hand-off-ready.docx
+*.docx
+*.pptx
+*.pdf
+work.txt
+build_deck.py
+
+# Internal planning documents kept out of the public tree
+SafeHeap_Complete_Master_Handover_Document.txt
+SafeHeap_Project_Blueprint_and_Pitch_Guide.txt
+SafeHeap_Software_Playbook.md

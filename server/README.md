@@ -385,7 +385,8 @@ See the root [deployment guide](../DEPLOYMENT.md) for Atlas and hosting steps.
 - Self-service membership invitations and role-specific permissions. Website
   OIDC login, tenant-scoped customer routes, and enrolled per-hub gateway
   credentials are implemented; the shared gateway token is demo-only by default.
-- Validated microbial growth timing; the drying curve and 30-sphere layout are
+- Validated microbial growth timing; the drying curve and the 27-position
+  layout are
   prototype data.
 - Deployment/lifecycle state, so real `deployed` and `stillToRecover` counts are
   unavailable.
