@@ -71,8 +71,9 @@ Ball B (DHT22): same file on that board, change `HUB_ID` to `BALL-B`,
 `NODE_ID` to `DEV-B2-2`, `SLOT_ID` to `B2-2`, and
 `SENSOR_KIND` to `SENSOR_DHT22`.
 
-`SLOT_ID` must be one of the yard's 27 positions (`A1-1` … `C3-3`). Two balls
-must never use the same slot.
+`SLOT_ID` must be one of the demo batch's 27 slot IDs (`A1-1` … `C3-3`). Two
+balls must never use the same slot. A slot is a label in the demo layout, not a
+surveyed position in the heap.
 
 ### Do not use 127.0.0.1
 

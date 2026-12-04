@@ -54,9 +54,6 @@ quiet, and what the record said when the batch closed.**
 - 🧾 **Produces a record a buyer can check.** Closing a batch hashes its readings
   (SHA-256) and signs the record with ECDSA P-256, so verification needs a public
   key, not a shared secret.
-- 🔐 **Keeps tenants apart.** Customer batches, spheres, gateways and readings are
-  owned server-side; a request header can only *select* among a signed-in
-  identity's memberships.
 
 ## Register a sphere, then send a reading
 
@@ -82,10 +79,9 @@ curl -X POST http://127.0.0.1:8080/api/heap/telemetry \
        "moisture_wb":17.4,"active_pads":1,"hub_rssi":-46,"risk_level":"CRITICAL"}'
 ```
 
-Customer uploads on `/api/ingest` accept only hardware registered to that
-customer, and the bench route above links a packet to registered spheres
-**inside the open workspace tenant** — so an unauthenticated bench route can
-never write into another customer's batch.
+Uploads on `/api/ingest` accept only hardware registered to that batch, and the
+bench route above links a packet to registered spheres in the open workspace, so
+a bench packet cannot land in a batch it was not registered under.
 
 ## Feature status
 
@@ -96,7 +92,7 @@ never write into another customer's batch.
 | Live hardware | USB serial bridge, per-sphere latest packet, totem, neighbour bonds | ✅ |
 | Mesh | Anchor-free positioning from link loss, Tikhonov wet-pocket solve | ✅ |
 | Records | Batch close, SHA-256 readings digest, ECDSA P-256 signature, CSV export | ✅ |
-| Customers | Batches, sphere registration, recovery, tenant-scoped auth, OIDC | ✅ |
+| Registration | Create a batch, register a sphere, remove a mis-registration, log recovery | ✅ |
 | Hubs | Operator-enrolled credentials (hashed), heartbeat, online window | ✅ |
 | Firmware | ESP-NOW sphere + hub sketches, Wi-Fi ball sketch | 🚧 reference only |
 | Offline | microSD store-and-forward queue, hash-chained offline log | 🚧 designed |
@@ -173,8 +169,9 @@ forwards real packets from a bench hub over USB.
 
 ## Connecting hardware
 
-A hub authenticates with a per-hub credential enrolled by an operator, and never
-sends a tenant ID — the server derives ownership from the credential.
+A hub authenticates with a per-hub credential enrolled by an operator. The
+server works out what that hub may write from the credential itself, never from
+the request body.
 
 ```http
 POST /api/gateway/heartbeat
@@ -200,14 +197,13 @@ one SHT30 or DHT22, one `config.h`.
 | `POST` | `/api/ingest` | Hub upload, idempotent, v1 and v2 schemas |
 | `POST` | `/api/heap/telemetry` | Live bench packets from the serial bridge |
 | `GET` | `/api/heap/live` | Newest packet per sphere, totem, neighbour bonds |
-| `POST` | `/api/customer/batches` | Create a tenant-owned batch (session + CSRF) |
-| `POST` | `/api/admin/gateways` | Operator-enroll a hub; credential returned once |
+| `POST` | `/api/customer/batches/{id}/spheres` | Register a sphere under a batch |
 
 ## Repository tour
 
 | Path | What it is |
 |---|---|
-| `server/` | Rust/Axum API — ingest, batches, auth, tenant scoping, mesh solve, signing |
+| `server/` | Rust/Axum API — ingest, batches, mesh solve, record signing |
 | `web/` | React + TypeScript + Vite + Three.js dashboard |
 | `firmware/` | Reference ESP-NOW hub and sphere sketches, plus a Wi-Fi ball sketch |
 | `tools/` | USB serial bridge, hub simulator, demo seeding |
@@ -218,20 +214,13 @@ one SHT30 or DHT22, one `config.h`.
 
 ## Security
 
-Small codebase, real trust boundaries:
-
-- **Nothing secret reaches the browser.** The Mongo URI, admin token, shared
-  ingest token and hub credentials live only on the server. `.env` is ignored;
-  `.env.example` has placeholders.
-- **Sessions.** OIDC Authorization Code + PKCE with one-time `state` and `nonce`,
-  opaque session tokens stored as SHA-256 hashes, `HttpOnly` + `SameSite=Lax`
-  cookies, and a separate CSRF token checked with a strict `Origin`.
-- **Tenancy.** Ownership is resolved server-side on every read and write; a
-  header can only select among the identity's active memberships.
-- **Hubs.** Credentials are SHA-256 hashed at rest, bound to one tenant and hub
-  ID, and revocation takes effect on the next request.
+- **Nothing secret reaches the browser.** The Mongo URI, ingest token and hub
+  credentials live only on the server. `.env` is ignored; `.env.example` holds
+  placeholders only.
+- **Hubs.** A hub uploads with its own credential; the server stores only its
+  SHA-256 hash, and revoking it takes effect on the next request.
 - **Fail closed.** Production refuses to start without MongoDB and its required
-  secrets, and unauthenticated demo routes are unmounted unless enabled.
+  secrets, and the unauthenticated demo routes are unmounted unless enabled.
 
 The hosted demo deliberately enables those demo routes so judges can drive the
 simulation. Read [`SECURITY.md`](SECURITY.md) before treating any deployment as

@@ -57,7 +57,7 @@ The Rust source is split into `server/src/main.rs` (routes, state, static servin
 
 | View | What it demonstrates |
 |---|---|
-| **Yard monitor** | 3×3 zone grid with G/Y/R + words, risk index, selected-zone detail, gateway status |
+| **Yard monitor** | 3D heap of 27 planned slots with G/Y/R + words, risk index, selected-sphere detail, gateway status |
 | **Exporter portal** | KPIs, SVG drying curve with action line, batch metadata, hash chain, readings table |
 | **How it works** | sensing → edge decision → record, architecture strip, scope and non-claims |
 | **Certificate** | printable A4 process record with per-zone table, chain head and disclaimer |
