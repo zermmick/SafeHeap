@@ -287,7 +287,7 @@ export default function YardView({
           <p className="lede">
             {showLive
               ? `${liveNodes.length} sphere${liveNodes.length === 1 ? " is" : "s are"} streaming from the hub. ${meshFixed > 0 ? "Positions come from the last solved radio round; low-confidence fixes are drawn as soft halos." : "Positions are estimated from hub signal strength."} A sphere silent for ${Math.round((live?.staleAfterMs ?? 10_000) / 1000)} s keeps its place with a grey dashed ring.`
-              : `${nodes.length} planned slots in a ${gridDims} grid, at three depths (12, 35 and 75 cm). Each slot shows its last reported reading; a slot that has not reported stays empty.`}
+              : `${nodes.length} planned slots for this batch. Spheres fill them in the order they are registered, and each slot shows that sphere's last reading; a slot with no sphere stays empty.`}
           </p>
         </div>
         <div className="head-meta">
