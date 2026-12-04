@@ -106,11 +106,16 @@ never write into another customer's batch.
 
 ```mermaid
 flowchart LR
-  S["Sensor spheres<br/>ESP32-C3 · SHT4x + pads"] <-->|"ESP-NOW"| H["Yard hub<br/>risk decision · totem alarm"]
-  H <-->|"HTTPS · per-hub credential"| API["Rust / Axum API"]
-  API <--> DB[("MongoDB Atlas")]
-  API -->|"same-origin JSON"| WEB["React · TypeScript · Three.js"]
-  B["Bench hub"] -->|"USB serial"| BR["hub-bridge.py"] --> API
+  S["Spheres<br/>ESP32-C3"] <-->|"ESP-NOW"| H["Yard hub<br/>edge risk"]
+  H <-->|"HTTPS"| API["Rust API"]
+  API <--> DB[("Atlas")]
+  API -->|"JSON"| WEB["Dashboard"]
+  B["Bench hub"] -->|"USB"| BR["bridge"] --> API
+
+  style S fill:#F5F0E4,stroke:#B4552D
+  style H fill:#F5F0E4,stroke:#B4552D
+  style API fill:#F5F0E4,stroke:#1F4D3A
+  style WEB fill:#F5F0E4,stroke:#1F4D3A
 ```
 
 - One Rust service serves both the built website and `/api`, so the browser never
