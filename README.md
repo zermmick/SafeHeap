@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="docs/assets/yard.png" alt="SafeHeap live yard: a 3D lattice of sensor spheres with three positions marked prototype-critical, next to the batch risk index and a registered sphere reporting 17.4% moisture" width="100%">
-
 # SafeHeap
 
 **Moisture-aware storage for copra heaps.**
@@ -56,12 +54,10 @@ quiet, and what the record said when the batch closed.**
   owned server-side; a request header can only *select* among a signed-in
   identity's memberships.
 
-## Registered sphere → reading on screen
+## Register a sphere, then send a reading
 
 The flow this repo is built around: register hardware, watch it report, and see
 the same values in the batch record.
-
-<img src="docs/assets/record.png" alt="SafeHeap record view: mean and wettest reported moisture, drying curve against the 12% action line, and a batch record with a SHA-256 readings digest and an ECDSA P-256 signature" width="100%">
 
 ```bash
 # 1. create a batch (signed-out demo workspace)
@@ -211,7 +207,7 @@ one SHT30 or DHT22, one `config.h`.
 | `firmware/` | Reference ESP-NOW hub and sphere sketches, plus a Wi-Fi ball sketch |
 | `tools/` | USB serial bridge, hub simulator, demo seeding |
 | `shared/` | Threshold bands and a sample ingest payload used by both sides |
-| `docs/` | Hub HTTP contract and README screenshots |
+| `docs/` | The hub HTTP contract that firmware is written against |
 | `ARCHITECTURE.md` | Intended end-to-end system and where the code falls short |
 | `DEPLOYMENT.md` | Atlas + Render + Vercel setup and production rules |
 
