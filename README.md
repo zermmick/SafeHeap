@@ -3,9 +3,8 @@
 # SafeHeap
 
 **Moisture-aware storage for copra heaps.**
-Spheres read the inside of the pile, the yard hub makes the risk call, and the
-same verdict reaches the worker, the miller and the buyer — with a signed record
-the buyer can verify offline.
+
+Spheres read the inside of the pile, the yard hub makes the risk call, and the same verdict reaches the worker, the miller and the buyer — with a signed record the buyer can check offline.
 
 [**Live demo**](https://safeheap.onrender.com) · [Architecture](ARCHITECTURE.md) · [Deployment](DEPLOYMENT.md) · [API](server/README.md) · [Firmware](firmware/README.md)
 
@@ -13,7 +12,7 @@ the buyer can verify offline.
 [![License: MIT](https://img.shields.io/badge/license-MIT-1F4D3A)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-B4552D?logo=rust&logoColor=white)](server/Cargo.toml)
 [![React 19](https://img.shields.io/badge/React-19-1F4D3A?logo=react&logoColor=white)](web/package.json)
-[![MongoDB Atlas](https://img.shields.io/badge/MongoDB-Atlas-2C7454?logo=mongodb&logoColor=white)](DEPLOYMENT.md)
+[![MongoDB Atlas](https://img.shields.io/badge/MongoDB-Atlas-2C742C?logo=mongodb&logoColor=white)](DEPLOYMENT.md)
 [![ESP32-C3](https://img.shields.io/badge/hardware-ESP32--C3-B4552D?logo=espressif&logoColor=white)](firmware/README.md)
 
 </div>
@@ -26,39 +25,23 @@ the buyer can verify offline.
 
 ## The problem
 
-Copra and other dried commodities reabsorb moisture in storage. Once free water
-and temperature line up, *Aspergillus flavus* can germinate and produce
-aflatoxin — a contaminant that survives most downstream processing and can
-destroy the export value of a whole lot.
+Copra and other dried commodities reabsorb moisture in storage. Once free water and temperature line up, *Aspergillus flavus* can germinate and produce aflatoxin — a contaminant that survives most downstream processing and can destroy the export value of a whole lot.
 
-The failure is invisible from outside the heap. A wet pocket forms in the middle,
-the surface looks fine, and the problem is discovered by the buyer rather than
-the farmer. SafeHeap exists to make the inside of the heap legible: **which
-pocket is wet, whether the batch is inside its drying band, which sphere has gone
-quiet, and what the record said when the batch closed.**
+The failure is invisible from outside the heap. A wet pocket forms in the middle, the surface looks fine, and the problem is discovered by the buyer rather than the farmer. SafeHeap exists to make the inside of the heap legible: **which pocket is wet, whether the batch is inside its drying band, which sphere has gone quiet, and what the record said when the batch closed.**
 
 ## What it does
 
-- 📍 **Turns a pile into a map.** The dashboard models a batch as 27 planned
-  slots — three courses of 3 × 3, labelled `A1-1` … `C3-3` — drawn as a 3D heap
-  you can orbit and tap. That grid is a naming and display scheme, not a survey:
-  a real heap is not a matrix, and a slot with no reading stays empty rather than
-  being coloured "safe".
-- 🌡️ **Reports what the spheres measured.** Moisture (wet basis), temperature,
-  air humidity, battery, RSSI, contact pads and the hub's own edge risk verdict.
-  Each stored reading keeps the calibration ID and calculation version the hub
-  sent, so a derived value can be traced back to the model that produced it.
-- 🧠 **Decides at the edge.** The hub owns the local risk call and the totem, so
-  the internet is not in the safety loop. Queuing through an outage and syncing
-  later is designed but not implemented yet.
-- 🧾 **Produces a record a buyer can check.** Closing a batch hashes its readings
-  (SHA-256) and signs the record with ECDSA P-256, so verification needs a public
-  key, not a shared secret.
+- 📍 **Turns a pile into a map.** The dashboard models a batch as 27 planned slots — three courses of 3 × 3, labelled `A1-1` … `C3-3` — drawn as a 3D heap you can orbit and tap. That grid is a naming and display scheme, not a survey: a real heap is not a matrix, and a slot with no reading stays empty rather than being coloured "safe".
+- 🌡️ **Reports what the spheres measured.** Moisture (wet basis), temperature, air humidity, battery, RSSI, contact pads and the hub's own edge risk verdict. Each stored reading keeps the calibration ID and calculation version the hub sent, so a derived value can be traced back to the model that produced it.
+- 🧠 **Decides at the edge.** The hub owns the local risk call and the totem, so the internet is not in the safety loop. Queuing through an outage and syncing later is designed but not implemented yet.
+- 🧾 **Produces a record a buyer can check.** Closing a batch hashes its readings (SHA-256) and signs the record with ECDSA P-256, so verification needs a public key, not a shared secret.
 
 ## Register a sphere, then send a reading
 
-The flow this repo is built around: register hardware, watch it report, and see
-the same values in the batch record.
+The flow this repo is built around: create a batch, register hardware under it,
+watch it report, and see the same values in the batch record. The three curls
+below run verbatim against a local API on `127.0.0.1:8080` (the `Origin` header
+matches that address).
 
 ```bash
 # 1. create a batch (signed-out demo workspace)
@@ -79,9 +62,14 @@ curl -X POST http://127.0.0.1:8080/api/heap/telemetry \
        "moisture_wb":17.4,"active_pads":1,"hub_rssi":-46,"risk_level":"CRITICAL"}'
 ```
 
-Uploads on `/api/ingest` accept only hardware registered to that batch, and the
-bench route above links a packet to registered spheres in the open workspace, so
-a bench packet cannot land in a batch it was not registered under.
+On the hosted demo, steps 1 and 2 still work as written, but `/api/heap/telemetry`
+and `/api/ingest` are protected by the server's shared ingest token in
+`x-safeheap-token` — that token is not published in this README, so a literal
+copy-paste against `safeheap.onrender.com` stops at the third curl. The hosted
+demo is easiest to drive from the page buttons; the curls above are the local,
+no-token sentence. A bench packet is linked to registered spheres in the open
+workspace, so it cannot land in a batch it was not registered under.
+
 
 ## Feature status
 
@@ -92,13 +80,26 @@ a bench packet cannot land in a batch it was not registered under.
 | Live hardware | USB serial bridge, per-sphere latest packet, totem, neighbour bonds | ✅ |
 | Mesh | Anchor-free positioning from link loss, Tikhonov wet-pocket solve | ✅ |
 | Records | Batch close, SHA-256 readings digest, ECDSA P-256 signature, CSV export | ✅ |
-| Registration | Create a batch, register a sphere, remove a mis-registration, log recovery | ✅ |
+| Registration | Create a batch, register a sphere, remove a mis-registration (`DELETE /api/customer/batches/{id}/spheres/{hardwareId}`), log recovery | ✅ |
 | Hubs | Operator-enrolled credentials (hashed), heartbeat, online window | ✅ |
 | Firmware | ESP-NOW sphere + hub sketches, Wi-Fi ball sketch | 🚧 reference only |
 | Offline | microSD store-and-forward queue, hash-chained offline log | 🚧 designed |
 | Field validation | Pad calibration, ESP-NOW range, surveyed coordinates | 🚧 not done |
 
-## How it works
+## What is in this repo
+
+| Path | What it is |
+|---|---|
+| `server/` | Rust/Axum API — ingest, batches, mesh solve, record signing |
+| `web/` | React + TypeScript + Vite + Three.js dashboard |
+| `firmware/` | Reference ESP-NOW hub and sphere sketches, plus a Wi-Fi ball sketch |
+| `tools/` | USB serial bridge, hub simulator, demo seeding |
+| `shared/` | Threshold bands and a sample ingest payload used by both sides |
+| `docs/` | The hub HTTP contract that firmware is written against |
+| `ARCHITECTURE.md` | Intended end-to-end system and where the code falls short |
+| `DEPLOYMENT.md` | Atlas + Render + Vercel setup and production rules |
+
+## How it fits together
 
 ```mermaid
 flowchart TD
@@ -114,22 +115,22 @@ flowchart TD
   API -->|"JSON"| W
 ```
 
-- One Rust service serves both the built website and `/api`, so the browser never
-  talks to Atlas and there is no CORS layer to misconfigure.
+- One Rust service serves both the built website and `/api`, so the browser never talks to Atlas and there is no CORS layer to misconfigure.
 - Distance comes from a log-distance model (`-40 dBm` at 1 m, exponent 2.6,
   clamped 0.4–4.5 m). It places a sphere on the floor; it never feeds the
-  moisture or risk decision.
+  moisture or risk decision. The demo fixture's planned host is `B2-2`, with a
+  0.20 m pitch, a farthest-in-plan sphere 0.35 m from the host, and a worst-case
+  pair 0.69 m apart — all inside the 1.0 m design range.
 - Wet pockets are estimated from link losses with a Tikhonov-regularised
   least-squares fit over a small cell grid (at most 8 × 8, ridge 0.2 m²), so one
   noisy link does not invent a pocket.
 - A sphere silent for 10 s is drawn with a grey dashed ring and stops driving the
   totem. Silence is never treated as recovery.
 
+
 ## Quick start
 
-Requires Rust 1.85+ (edition 2024) and Bun. MongoDB is optional — with no
-`MONGODB_URI` the API keeps a local JSON snapshot and the demo runs with no
-database.
+Requires Rust 1.85+ (edition 2024) and Bun. MongoDB is optional — with no `MONGODB_URI` the API keeps a local JSON snapshot and the demo runs with no database.
 
 ```bash
 git clone https://github.com/zermmick/SafeHeap.git
@@ -146,8 +147,7 @@ bun install
 bun run dev
 ```
 
-Vite proxies `/api` to the API, so there is no API URL to configure. To run a
-single production process instead:
+Vite proxies `/api` to the API, so there is no API URL to configure. To run a single production process instead:
 
 ```bash
 cd web && bun run build
@@ -157,21 +157,16 @@ cd ../server && cargo run     # http://127.0.0.1:8080
 ## What to click in the demo
 
 1. The yard opens on a seeded fixture: one position on watch, three reported.
-2. **Preview Red Alert** → the prototype-critical positions turn red and the
-   banner names them.
+2. **Preview Red Alert** → the prototype-critical positions turn red and the banner names them.
 3. **Coco peat** → the bands move to 15–18 % and the curve follows.
 4. **Record** → export the readings CSV, then open the process record.
 5. **Register hardware** → create a batch, register a sphere, watch it report.
 
-Without a board: `node tools/hub-simulator.mjs` fakes an enrolled hub heartbeat,
-and `python tools/hub-bridge.py --port COM5 --base-url http://127.0.0.1:8080`
-forwards real packets from a bench hub over USB.
+Without a board: `node tools/hub-simulator.mjs` fakes an enrolled hub heartbeat, and `python tools/hub-bridge.py --port COM5 --base-url http://127.0.0.1:8080` forwards real packets from a bench hub over USB.
 
 ## Connecting hardware
 
-A hub authenticates with a per-hub credential enrolled by an operator. The
-server works out what that hub may write from the credential itself, never from
-the request body.
+A hub authenticates with a per-hub credential enrolled by an operator. The server works out what that hub may write from the credential itself, never from the request body.
 
 ```http
 POST /api/gateway/heartbeat
@@ -179,11 +174,7 @@ x-safeheap-gateway-token: sh_...
 {"hubId": "FARM-A-HUB-01", "firmwareVersion": "1.4.2", "queueDepth": 12}
 ```
 
-The full contract — every field, every status code, and what firmware must not
-send — is [`docs/hub-http-contract.md`](docs/hub-http-contract.md). Wiring tables
-and the failures you will actually hit are in [`firmware/README.md`](firmware/README.md).
-The fastest path to a real board on the site is the Wi-Fi ball sketch: one ESP32,
-one SHT30 or DHT22, one `config.h`.
+The full contract — every field, every status code, and what firmware must not send — is [`docs/hub-http-contract.md`](docs/hub-http-contract.md). Wiring tables and the failures you will actually hit are in [`firmware/README.md`](firmware/README.md). The fastest path to a real board on the site is the Wi-Fi ball sketch: one ESP32, one SHT30 or DHT22, one `config.h`.
 
 ## API at a glance
 
@@ -199,63 +190,32 @@ one SHT30 or DHT22, one `config.h`.
 | `GET` | `/api/heap/live` | Newest packet per sphere, totem, neighbour bonds |
 | `POST` | `/api/customer/batches/{id}/spheres` | Register a sphere under a batch |
 
-## Repository tour
-
-| Path | What it is |
-|---|---|
-| `server/` | Rust/Axum API — ingest, batches, mesh solve, record signing |
-| `web/` | React + TypeScript + Vite + Three.js dashboard |
-| `firmware/` | Reference ESP-NOW hub and sphere sketches, plus a Wi-Fi ball sketch |
-| `tools/` | USB serial bridge, hub simulator, demo seeding |
-| `shared/` | Threshold bands and a sample ingest payload used by both sides |
-| `docs/` | The hub HTTP contract that firmware is written against |
-| `ARCHITECTURE.md` | Intended end-to-end system and where the code falls short |
-| `DEPLOYMENT.md` | Atlas + Render + Vercel setup and production rules |
-
 ## Security
 
-- **Nothing secret reaches the browser.** The Mongo URI, ingest token and hub
-  credentials live only on the server. `.env` is ignored; `.env.example` holds
-  placeholders only.
-- **Hubs.** A hub uploads with its own credential; the server stores only its
-  SHA-256 hash, and revoking it takes effect on the next request.
-- **Fail closed.** Production refuses to start without MongoDB and its required
-  secrets, and the unauthenticated demo routes are unmounted unless enabled.
+- **Nothing secret reaches the browser.** The Mongo URI, ingest token and hub credentials live only on the server. `.env` is ignored; `.env.example` holds placeholders only.
+- **Hubs.** A hub uploads with its own credential; the server stores only its SHA-256 hash, and revoking it takes effect on the next request.
+- **Fail closed.** Production refuses to start without MongoDB and its required secrets, and the unauthenticated demo routes are unmounted unless enabled.
 
-The hosted demo deliberately enables those demo routes so judges can drive the
-simulation. Read [`SECURITY.md`](SECURITY.md) before treating any deployment as
-production.
+The hosted demo deliberately enables those demo routes so judges can drive the simulation. Read [`SECURITY.md`](SECURITY.md) before treating any deployment as production.
 
 ## Tests and CI
 
 ```bash
-cd server && cargo fmt --check && cargo test --locked   # 125 tests
+cd server && cargo fmt --check && cargo test --locked   # ~125 cases
 cd web && bun run build                                # tsc --noEmit + vite build
 ```
 
-GitHub Actions runs both jobs on every push, with a real `mongod` service so the
-Mongo store cases execute instead of skipping. A separate keepalive workflow
-pings the free Render service so the demo stays awake during judging.
+GitHub Actions runs both jobs on every push, with a real `mongod` service so the Mongo store cases execute instead of skipping. A separate keepalive workflow pings the free Render service so the demo stays awake during judging.
 
 ## Honest limits
 
-- **The lattice is a plan, not the heap.** 27 slots in a 3 × 3 × 3 grid is the
-  dashboard's model of a batch. Spheres fill slots in registration order and live
-  fixes come from a radio-link estimate relative to the hub, so no position is
-  surveyed and a slot ID is a label rather than a coordinate.
-- The planned layout and the drying curve are prototype data. The reference brief
-  says 30 positions; the code says 27. It is unresolved and documented in
-  [`ARCHITECTURE.md`](ARCHITECTURE.md).
-- No time-to-microbial-danger estimate is shown; the API rejects that field
-  rather than inventing one.
-- Moisture needs the copper pads plus a per-material calibration. The Wi-Fi ball
-  sketch measures air temperature and humidity only, and says so on screen.
-- ESP-NOW range, the microSD queue and the hash-chained offline log are designed
-  but not field-tested.
-- Deployment and "still to recover" counts are not implemented; a quiet sphere is
-  never counted as recovered.
-- Depth fusion and SMACOF-style MDS are not implemented; positioning is the
-  log-distance estimate from link loss.
+- **The lattice is a plan, not the heap.** 27 slots in a 3 × 3 × 3 grid is the dashboard's model of a batch. Spheres fill slots in registration order and live fixes come from a radio-link estimate relative to the hub, so no position is surveyed and a slot ID is a label rather than a coordinate.
+- The planned layout and the drying curve are prototype data. The reference brief says 30 positions; the code says 27. It is unresolved and documented in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+- No time-to-microbial-danger estimate is shown; the API rejects that field rather than inventing one.
+- Moisture needs the copper pads plus a per-material calibration. The Wi-Fi ball sketch measures air temperature and humidity only, and says so on screen.
+- ESP-NOW range, the microSD queue and the hash-chained offline log are designed but not field-tested.
+- Deployment and "still to recover" counts are not implemented; a quiet sphere is never counted as recovered.
+- Depth fusion and SMACOF-style MDS are not implemented; positioning is the log-distance estimate from link loss.
 
 ## Documentation
 
