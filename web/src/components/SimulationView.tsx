@@ -135,14 +135,10 @@ function riskRun(initial: number, temp: number, rh: number, day: number) {
 function bandNote(spec: BandSpec, status: Status, mode: Mode): string {
   const limits = band(mode);
   if (status === "RED") {
-    return mode === "copra"
-      ? `Above ${limits.dangerAt}% — grade and aflatoxin exposure both at risk.`
-      : `Outside the ${limits.lowAt}–${limits.dangerAt}% band for coco peat.`;
+    return mode === "copra" ? `Above ${limits.dangerAt}%` : `Outside ${limits.lowAt}–${limits.dangerAt}%`;
   }
-  if (status === "WATCH") {
-    return `Within ${(limits.dangerAt - limits.watchAt).toFixed(1)} points of the action line.`;
-  }
-  return spec.sensorLayer ? "Dries first; it hides the pocket below." : "Model band only; no sphere sits here.";
+  if (status === "WATCH") return "Near action line";
+  return spec.sensorLayer ? "Dries first" : "No sphere here";
 }
 
 function riskLevelFor(status: Status): RiskLevel {
@@ -442,12 +438,6 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
 
   const overBands = bands.filter(({ mc }) => statusFor(mode, mc) === "RED").length;
   const watchBands = bands.filter(({ mc }) => statusFor(mode, mc) === "WATCH").length;
-  const bandPill = overBands
-    ? `${overBands} band${overBands === 1 ? "" : "s"} over the line`
-    : watchBands
-      ? `${watchBands} band${watchBands === 1 ? "" : "s"} near the line`
-      : "All bands inside";
-
   function resize(key: keyof Lattice, next: number) {
     const [min, max] = SIZE_LIMITS[key];
     const value = clamp(next, min, max);
@@ -478,23 +468,16 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
 
   return (
     <div className="view simulation">
-      <div className="section-head">
+      <header className="page-head section-head">
         <div>
-          <p className="eyebrow">Simulation panel · {mode === "copra" ? "copra" : "coco peat"} profile</p>
-          <h1>Test a heap layout without building it.</h1>
-          <p className="lede">
-            A working yard monitor for the demo round: a lattice you can resize, a clock you can run at speed and a
-            totem that reacts to the model. Nothing here changes the live batch, the stored readings or the yard totem.
-          </p>
+          <span className="eyebrow">METHOD / SIMULATION · {mode === "copra" ? "COPRA" : "COCO PEAT"}</span>
+          <h1>Model <em>sandbox.</em></h1>
         </div>
         <div className="head-meta">
-          <span className="batch-chip">SIM · no live data</span>
-          <span className="muted">
-            {size.cols} × {size.rows} × {size.layers} · {simNodes.length} simulated spheres · target {lines.targetLow}–
-            {lines.targetHigh}% wb
-          </span>
+          <span className="batch-chip">MODEL ONLY</span>
+          <span className="muted">{size.cols} × {size.rows} × {size.layers} · target {lines.targetLow}–{lines.targetHigh}% wb</span>
         </div>
-      </div>
+      </header>
 
       <div className="kpi-row">
         <article className="kpi">
@@ -503,9 +486,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             {day.toFixed(2)}
             <small>days</small>
           </strong>
-          <em>
-            {running ? `running at ${speed} h / s` : "clock paused"} · of {DAYS_MAX} days
-          </em>
+          <em>{running ? `${speed} h/s` : "Paused"} · max {DAYS_MAX} d</em>
         </article>
         <article className={`kpi ${statusFor(mode, coreBand.mc) === "RED" ? "alert" : ""}`}>
           <span>Wet-core moisture</span>
@@ -513,12 +494,12 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             {coreBand.mc.toFixed(1)}
             <small>% wb</small>
           </strong>
-          <em>deepest modelled band</em>
+          <em>Deepest band</em>
         </article>
         <article className="kpi">
           <span>Wet-core water activity</span>
           <strong>{coreAw.toFixed(2)}</strong>
-          <em>{coreAw > AW_GATE ? `above the ${AW_GATE} gate` : `below the ${AW_GATE} gate`}</em>
+          <em>{coreAw > AW_GATE ? "Above" : "Below"} {AW_GATE} gate</em>
         </article>
         <article className={`kpi ${risk.index >= 65 ? "alert" : ""}`}>
           <span>Modelled risk index</span>
@@ -526,10 +507,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             {risk.index}
             <small>/100</small>
           </strong>
-          <em>
-            {risk.wetHours} h above aw {AW_GATE}
-            {thermalBump(temp) === 0 ? " · thermal gate closed" : ""}
-          </em>
+          <em>{risk.wetHours} h above aw {AW_GATE}{thermalBump(temp) === 0 ? " · thermal gate closed" : ""}</em>
         </article>
       </div>
 
@@ -539,17 +517,14 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             <div className="panel-head">
               <div>
                 <h2>Simulated yard</h2>
-                <p>
-                  Every sphere reports the dry-down model at this hour. Tap one to zoom in; tap it again or press Esc to
-                  pull back.
-                </p>
+                <p>Tap a sphere. Esc to return.</p>
               </div>
               <div className="sim-yard-tools">
                 <span className={`pill ${totem.color === "RED" ? "red" : totem.color === "ORANGE" ? "amber" : "green"}`}>
                   {totem.color} · {alerts.length} alerting
                 </span>
                 <button className="btn btn-ghost" onClick={resetViewNow}>
-                  Reset view
+                  Reset
                 </button>
               </div>
             </div>
@@ -574,7 +549,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             </div>
 
             <div className="yard-canvas sim-canvas" aria-label={`Simulated lattice with ${simNodes.length} spheres`}>
-              <Suspense fallback={<div className="lattice-fallback">Building the simulated lattice…</div>}>
+              <Suspense fallback={<div className="lattice-fallback">Loading lattice…</div>}>
                 <CrystalLattice
                   nodes={simNodes}
                   zones={simZones}
@@ -585,12 +560,13 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                   pingedId={null}
                   pingAt={null}
                   resetView={resetView}
+                  pointerTilt
+                  showMoistureLine
+                  sceneVariant="yard"
                 />
               </Suspense>
               <span className="canvas-hint">
-                {active
-                  ? "Drag to look around · tap the sphere again or press Esc to go back"
-                  : "Drag to orbit · tap a sphere to zoom in"}
+                {active ? "Drag · tap again or Esc" : "Drag · tap a sphere"}
               </span>
               <span className={`canvas-alert totem ${totem.color.toLowerCase()}`}>
                 <i className="status-dot" style={{ background: totem.color }} />
@@ -603,7 +579,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                   <div className="inspect-head">
                     <span className="inspect-id">{active.id}</span>
                     <button className="inspect-close" onClick={() => setSelected("")} aria-label="Back to yard">
-                      Close
+                      ✕
                     </button>
                   </div>
                   <span className={`node-state-chip ${activeTone}`}>
@@ -611,7 +587,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                   </span>
                   <dl>
                     <div>
-                      <dt>Modelled moisture</dt>
+                      <dt>Moisture</dt>
                       <dd>{(active.moisture ?? 0).toFixed(1)}% wb</dd>
                     </div>
                     <div>
@@ -619,10 +595,8 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                       <dd>{layerWord(active.layer)}</dd>
                     </div>
                     <div>
-                      <dt>Simulated air</dt>
-                      <dd>
-                        {temp} °C · {rh}% RH
-                      </dd>
+                      <dt>Air</dt>
+                      <dd>{temp} °C · {rh}% RH</dd>
                     </div>
                     <div>
                       <dt>Zone</dt>
@@ -630,10 +604,10 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                     </div>
                   </dl>
                   <button className="inspect-back" onClick={() => toggleTurn(active.id)}>
-                    {active.raked ? "Undo turn" : "Turn this pocket"}
+                    {active.raked ? "Undo turn" : "Turn pocket"}
                   </button>
                   <button className="inspect-back" onClick={() => setSelected("")}>
-                    ← Back to yard
+                    ← Heap
                   </button>
                 </div>
               )}
@@ -658,12 +632,9 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             <div className="panel-head">
               <div>
                 <h2>Layer dry-down</h2>
-                <p>
-                  Each band dries toward the equilibrium moisture of the air you set; the core lags and keeps the pocket
-                  alive.
-                </p>
+                <p>Equilibrium dry-down by depth.</p>
               </div>
-              <span className={`pill ${overBands ? "red" : watchBands ? "amber" : "green"}`}>{bandPill}</span>
+              <span className={`pill ${overBands ? "red" : watchBands ? "amber" : "green"}`}>{overBands ? `${overBands} over` : watchBands ? `${watchBands} watch` : "Within band"}</span>
             </div>
 
             <SimChart curves={bands} mode={mode} day={day} />
@@ -677,19 +648,18 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               ))}
             </div>
             <p className="fineprint">
-              An anchor-derived model, not a sensor reading: aw is interpolated between {COPRA.targetLow.toFixed(1)} %
-              wb ↔ {AW_DRY} and {COPRA.dangerAt.toFixed(1)} % wb ↔ {AW_GATE}. Surface and mid-core dry fastest; a
-              compacted base and the wet core hold moisture far longer.
+              Model only. aw from {COPRA.targetLow.toFixed(1)}% wb ↔ {AW_DRY} and {COPRA.dangerAt.toFixed(1)}% wb ↔ {AW_GATE}.
             </p>
           </section>
 
           <section className="panel">
             <div className="panel-head compact">
               <div>
-                <h2>Depth bands at day {day.toFixed(2)}</h2>
-                <p>Modelled moisture at each band depth. No live reading is used.</p>
+                <h2>Depth bands · day {day.toFixed(2)}</h2>
+                <p>Modelled values, not measurements.</p>
               </div>
             </div>
+            <div className="sim-tablewrap">
             <table className="sim-table">
               <thead>
                 <tr>
@@ -697,7 +667,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                   <th>Moisture</th>
                   <th>aw</th>
                   <th>Status</th>
-                  <th className="sim-hide">What it means</th>
+                  <th className="sim-hide">Note</th>
                 </tr>
               </thead>
               <tbody>
@@ -727,6 +697,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                 })}
               </tbody>
             </table>
+            </div>
           </section>
         </div>
 
@@ -734,8 +705,8 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
           <section className="panel sim-controls" aria-label="Simulation controls">
             <div className="panel-head compact">
               <div>
-                <h2>Simulation controls</h2>
-                <p>The demo runs at {speed} simulated hours per real second.</p>
+                <h2>Controls</h2>
+                <p>{speed} simulated hours per second.</p>
               </div>
             </div>
 
@@ -754,11 +725,11 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                 </select>
               </label>
               <button className="btn btn-ghost" onClick={resetRun}>
-                Reset run
+                Reset
               </button>
             </div>
 
-            <p className="sim-label">Jump the drying clock</p>
+            <p className="sim-label">Jump clock</p>
             <div className="sim-presets">
               {JUMP_DAYS.map((value) => (
                 <button
@@ -772,7 +743,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             </div>
 
             <p className="sim-label">
-              Lattice size <span>{simNodes.length} spheres</span>
+              Size <span>{simNodes.length} spheres</span>
             </p>
             <Stepper
               label="Columns"
@@ -795,12 +766,12 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               max={SIZE_LIMITS.layers[1]}
               onChange={(next) => resize("layers", next)}
             />
-            <p className="fineprint">Resizing keeps the drying run and any turned pockets.</p>
+            <p className="fineprint">Resize keeps the run.</p>
 
             <div className="sim-row">
               <div>
-                <strong>Firmware crop mode</strong>
-                <small>One sphere, two crops — thresholds swap on the hub.</small>
+                <strong>Crop mode</strong>
+                <small>Thresholds swap on the hub.</small>
               </div>
               <div className="mode-switch sim-mode" role="group" aria-label="Simulated crop mode">
                 <button className={mode === "copra" ? "active" : ""} onClick={() => onMode("copra")}>
@@ -814,8 +785,8 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
 
             <div className="sim-row">
               <div>
-                <strong>Rake safety timer</strong>
-                <small>A turned pocket that has not dropped 0.5 pp re-alerts after 20 seconds.</small>
+                <strong>Rake timer</strong>
+                <small>Re-alert after 20s if not 0.5 pp drier.</small>
               </div>
               <span className="pill green">Armed</span>
             </div>
@@ -823,20 +794,19 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
             <div className="sim-row">
               <div>
                 <strong>Backhaul</strong>
-                <small>{offline ? "Wi-Fi pulled · local log only" : "Wi-Fi up · log mirroring"}</small>
+                <small>{offline ? "Offline · local log" : "Online"}</small>
               </div>
               <button className="btn btn-ghost" onClick={() => setOffline(!offline)}>
-                {offline ? "Restore Wi-Fi" : "Pull the Wi-Fi"}
+                {offline ? "Reconnect" : "Go offline"}
               </button>
             </div>
           </section>
 
           <section className="panel controls" aria-label="Model inputs">
             <h2>Heap and air</h2>
-            <p className="fineprint">The model inputs behind the lattice. Results update as you move a slider.</p>
 
             <label className="slider-label" htmlFor="sim-initial">
-              <span>Starting wet-pocket moisture</span>
+              <span>Start moisture</span>
               <b>{initial.toFixed(1)}% wb</b>
             </label>
             <input
@@ -849,12 +819,12 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               onChange={(event) => setInitial(Number(event.target.value))}
             />
             <div className="range-ends">
-              <span>14% · borderline</span>
-              <span>24% · fresh heap</span>
+              <span>14%</span>
+              <span>24%</span>
             </div>
 
             <label className="slider-label" htmlFor="sim-temp">
-              <span>Ambient temperature</span>
+              <span>Air temp</span>
               <b>{temp} °C</b>
             </label>
             <input
@@ -867,12 +837,12 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               onChange={(event) => setTemp(Number(event.target.value))}
             />
             <div className="range-ends">
-              <span>22 °C · bump off</span>
-              <span>38 °C · bump off</span>
+              <span>22 °C</span>
+              <span>38 °C</span>
             </div>
 
             <label className="slider-label" htmlFor="sim-rh">
-              <span>Ambient relative humidity</span>
+              <span>Air RH</span>
               <b>{rh}% RH</b>
             </label>
             <input
@@ -885,12 +855,12 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               onChange={(event) => setRh(Number(event.target.value))}
             />
             <div className="range-ends">
-              <span>45% · dry shed</span>
-              <span>90% · humid shed</span>
+              <span>45%</span>
+              <span>90%</span>
             </div>
 
             <label className="slider-label" htmlFor="sim-day">
-              <span>Simulated day</span>
+              <span>Day</span>
               <b>{day.toFixed(2)} days</b>
             </label>
             <input
@@ -903,8 +873,8 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
               onChange={(event) => setDay(Number(event.target.value))}
             />
             <div className="range-ends">
-              <span>Loaded</span>
-              <span>Day {DAYS_MAX}</span>
+              <span>0</span>
+              <span>{DAYS_MAX}</span>
             </div>
 
             <button
@@ -918,7 +888,7 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                 setSelected("");
               }}
             >
-              Reset model inputs
+              Reset inputs
             </button>
           </section>
 
@@ -935,34 +905,27 @@ export default function SimulationView({ mode, onMode }: { mode: Mode; onMode: (
                 style={{ background: totem.color === "RED" ? "#96291f" : totem.color === "ORANGE" ? "#8e5b0b" : "#2b6a4f" }}
               />
               <span>
-                <b>
-                  {alerts.length} of {simNodes.length} spheres alerting · {counts.RED} over · {counts.WATCH} watch
-                </b>
-                <small>
-                  What this yard&apos;s speaker and lamp would do. Turned pockets drop out of the alert list, like the
-                  live demo.
-                </small>
+                <b>{alerts.length} of {simNodes.length} alerting · {counts.RED} over · {counts.WATCH} watch</b>
+                <small>Simulated lamp and siren.</small>
               </span>
             </div>
           </section>
 
           <section className="panel" aria-label="Model limits">
-            <h2>What the model does</h2>
+            <h2>Model</h2>
             <ul className="ticks sim-list">
-              <li>Four depth bands, each with its own drying time constant</li>
-              <li>Water activity from the two corroborated copra anchors</li>
-              <li>
-                Risk gate needs aw &gt; {AW_GATE} <i>and</i> a temperature inside the 22–38 °C window
-              </li>
+              <li>Four depth bands with different drying rates</li>
+              <li>aw interpolated from two copra anchors</li>
+              <li>Risk gate: aw &gt; {AW_GATE} and 22–38 °C</li>
             </ul>
-            <h2 className="sim-subhead">What it does not do</h2>
+            <h2 className="sim-subhead">Limits</h2>
             <ul className="crosses sim-list">
-              <li>No sensor reading, calibration or field data involved</li>
-              <li>Not an aflatoxin prediction or a “time to danger” countdown</li>
-              <li>Ignores airflow, compaction, bulk density and heap shape</li>
-              <li>Holds temperature constant for the whole run</li>
+              <li>No sensor data or calibration</li>
+              <li>No aflatoxin or time-to-danger forecast</li>
+              <li>Ignores airflow, compaction and heap shape</li>
+              <li>Constant temperature</li>
             </ul>
-            <p className="fineprint">Simulation only. The lab is the legal instrument; this panel is for exploring the model.</p>
+            <p className="fineprint">Simulation only. Not a food-safety result.</p>
           </section>
         </aside>
       </div>

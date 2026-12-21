@@ -4,8 +4,8 @@ import DemoPanel from "./DemoPanel";
 import type { DemoAction } from "../api";
 import type { SphereNode, TotemCommand, Zone } from "../data";
 
-// The totem view opens after the data arrives, so the 3D scene can load on
-// demand without slowing the first paint of the yard.
+// The totem view opens after the data arrives, so the 3D scene loads on demand
+// without slowing the first paint of the yard.
 const CrystalLattice = lazy(() => import("./CrystalLattice"));
 
 export interface PingFlash {
@@ -92,42 +92,34 @@ export default function WorkerView({
   const [layer, setLayer] = useState<Layer>("all");
   const [drawer, setDrawer] = useState(false);
 
-  // Keep the cleared selection distinct from "nothing chosen yet". Falling back
-  // to the first sphere used to re-select it, so the camera could never pull out.
   const active = selected ? nodes.find((item) => item.id === selected) ?? null : null;
-  // Open on a sphere that is actually reporting, not the first lattice slot:
-  // an unchecked slot used to make the kiosk screen read "waiting" during a
-  // demo even when other spheres had data.
   const firstAlert = nodes.find((item) => totem.activeAlertNodes.includes(item.id));
   const node = active ?? firstAlert ?? nodes.find((item) => item.detected) ?? nodes[0];
   const status = nodeState(node);
   const needsAction = status === "risk" || status === "critical";
   const alertCount = totem.activeAlertNodes.length;
-  const headline =
-    node.simulated
-      ? "Simulated alert preview"
-      : status === "unknown"
-      ? "Waiting for sensor data"
+  const headline = node.simulated
+    ? "SIMULATED ALERT"
+    : status === "unknown"
+      ? "NO DATA"
       : totem.color === "RED"
-        ? "Check the reported reading"
+        ? `CHECK ${node.id}`
         : totem.color === "ORANGE"
-          ? "Prototype watch"
-          : "No reported alert";
-  const stateText =
-    node.simulated
-      ? "Simulated data only"
-      : status === "unknown"
-        ? "Awaiting moisture data"
-        : needsAction
-          ? "Prototype threshold crossed"
-          : status === "drying"
-            ? "Rake action recorded"
-            : "Within prototype band";
+          ? "WATCH"
+          : "WITHIN BAND";
+  const stateText = node.simulated
+    ? "Simulated value"
+    : status === "unknown"
+      ? "Awaiting data"
+      : needsAction
+        ? "Past prototype line"
+        : status === "drying"
+          ? "Rake logged"
+          : "Within band";
   // A silent yard is neutral, not green: green means a reading came in clear.
-  const totemTone = status === "unknown" && !node.simulated ? "idle" : totem.color.toLowerCase();
+  const totemTone = status === "unknown" && !node.simulated ? "unknown" : totem.color.toLowerCase();
+  const moisture = node.telemetry?.moistureWetBasisPct;
 
-  // Follow a *new* alert once, instead of re-selecting on every poll. Otherwise
-  // clearing the selection is immediately undone while the totem is alerting.
   const alertKey = totem.activeAlertNodes.join("|");
   const lastAlert = useRef("");
   useEffect(() => {
@@ -138,7 +130,6 @@ export default function WorkerView({
     if (next) onSelect(next.id);
   }, [alertKey, nodes, totem.activeAlertNodes, onSelect]);
 
-  // Escape always returns the camera to the full yard.
   useEffect(() => {
     if (!active) return;
     const onKey = (event: KeyboardEvent) => {
@@ -153,127 +144,182 @@ export default function WorkerView({
     if (active && next !== "all" && nodeLayer(active) !== next) onSelect("");
   }
 
+  const primaryAction = !active ? (
+    <button className="worker-action primary" onClick={() => onSelect(node.id)}>
+      <span>Inspect {node.id}</span>
+    </button>
+  ) : needsAction && !node.raked ? (
+    <button
+      className="worker-action primary alert"
+      onClick={() => onRake(node.id)}
+      disabled={!demoEnabled || demoBusy}
+    >
+      <RakeIcon />
+      <span>{demoBusy ? "Saving…" : "Record raking"}</span>
+    </button>
+  ) : (
+    <button
+      className="worker-action primary"
+      onClick={() => onPing(node.id)}
+      disabled={!demoEnabled}
+    >
+      <BellIcon />
+      <span>Find sphere</span>
+    </button>
+  );
+
   return (
     <div className="view worker-view">
-      <div className={`worker-totem ${totemTone}`} role="status" aria-live="polite">
-        <div className="worker-totem-main">
-          <span className="worker-lamp" aria-hidden="true" />
-          <h1>{headline}</h1>
-          {totem.alertActive && (
-            <span className="worker-siren">
-              <SirenIcon />
-            </span>
-          )}
+      <header className="worker-top">
+        <div>
+          <span className="eyebrow">WORKER KIOSK</span>
+          <h2>Worker <em>kiosk.</em></h2>
         </div>
-        <div className="worker-totem-sub">
-          <strong>
-            {alertCount
-              ? `${alertCount} dashboard alert${alertCount > 1 ? "s" : ""} · review source data`
-              : status === "unknown"
-                ? "No calibrated moisture reading for this ball"
-                : "No reported prototype alert"}
-          </strong>
-        </div>
-      </div>
-
-      <div className="worker-canvas">
-        <Suspense fallback={<div className="lattice-fallback">Loading the totem view…</div>}>
-          <CrystalLattice
-            nodes={nodes}
-            zones={zones}
-            totem={totem}
-            selected={selected}
-            onSelect={onSelect}
-            layer={layer}
-            pingedId={ping?.id ?? null}
-            pingAt={ping?.at ?? null}
-          />
-        </Suspense>
-        <div className="worker-layers" role="group" aria-label="Depth layer">
-          {LAYERS.map((item) => (
-            <button
-              key={item.id}
-              className={layer === item.id ? "active" : ""}
-              onClick={() => changeLayer(item.id)}
-              aria-pressed={layer === item.id}
-            >
-              {item.label}
-              <small>{item.hint}</small>
+        <div className="worker-top-actions">
+          {demoEnabled && (
+            <button className="btn btn-ghost on-dark" onClick={() => setDrawer(true)}>
+              <GearIcon /> Demo
             </button>
-          ))}
+          )}
+          <button className="btn btn-ghost on-dark" onClick={onExit}>← Yard</button>
         </div>
-        {active && (
-          <button className="worker-reset" onClick={() => onSelect("")}>
-            ← Reset view
-          </button>
-        )}
+      </header>
+
+      <div className="worker-grid">
+        <section className={`worker-hero ${totemTone}`} role="status" aria-live="polite">
+          <div className="worker-lamp-row">
+            <span className="worker-lamp" aria-hidden="true" />
+            <span className="worker-hero-label">{totem.color === "RED" ? "RED" : totem.color === "ORANGE" ? "AMBER" : status === "unknown" ? "NO READING" : "GREEN"} · TOTEM PREVIEW</span>
+            {totem.alertActive && <span className="worker-siren"><SirenIcon /></span>}
+          </div>
+          <h1>{headline}</h1>
+          <p className="worker-sub">
+            {alertCount
+              ? `${alertCount} dashboard alert${alertCount > 1 ? "s" : ""}`
+              : status === "unknown"
+                ? "No calibrated reading"
+                : "No prototype alert"}
+          </p>
+          <div className="worker-reading">
+            <div>
+              <span>Moisture</span>
+              <strong>{moisture == null ? "—" : moisture.toFixed(1)}<small> % wb</small></strong>
+            </div>
+            <div>
+              <span>State</span>
+              <strong className="worker-state-word">{stateText}</strong>
+            </div>
+          </div>
+          <div className="worker-card">
+            <div className="worker-card-id">
+              <span className="worker-zone">{node.id}</span>
+              <span className="worker-layer">{node.zone} · {nodeLayerLabel(node)} · {nodeLayer(node)}</span>
+            </div>
+            <div className="worker-facts">
+              <span>Temp <b>{node.telemetry?.temperatureC == null ? "—" : `${node.telemetry.temperatureC.toFixed(1)} °C`}</b></span>
+              <span>Battery <b>{node.telemetry?.batteryV == null ? "—" : `${node.telemetry.batteryV.toFixed(2)} V`}</b></span>
+              <span>From host <b>{node.distanceM === 0 ? "origin" : `${(node.distanceM * 100).toFixed(0)} cm`}</b></span>
+            </div>
+          </div>
+          <p className="worker-hint">
+            {node.simulated
+              ? "Simulated value. Not a physical heap reading."
+              : status === "unknown"
+                ? "Unknown is not safe. Check the sphere and hub."
+                : "Prototype bands. Verify with a calibrated meter."}
+          </p>
+          <ol className="worker-steps" aria-label="What to do next">
+            {(needsAction && !node.raked
+              ? [`Check the sphere ID: ${node.id}.`, "Rake this pocket, then log it here.", "Verify with a calibrated meter."]
+              : status === "unknown"
+                ? [`Find sphere ${node.id} in the heap.`, "Check that the hub has power and a signal.", "Do not treat a silent sphere as safe."]
+                : ["No rake needed right now.", "Keep the sphere in place until recovery.", "Log recovery when it leaves the heap."]
+            ).map((line, index) => (
+              <li key={line}>
+                <b>{index + 1}</b>
+                <span>{line}</span>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <section className="worker-stage" aria-label="Worker totem view">
+          <div className="worker-canvas">
+            <Suspense fallback={<div className="lattice-fallback">Loading the totem view…</div>}>
+              <CrystalLattice
+                nodes={nodes}
+                zones={zones}
+                totem={totem}
+                selected={active ? selected : ""}
+                onSelect={onSelect}
+                layer={layer}
+                pingedId={ping?.id ?? null}
+                pingAt={ping?.at ?? null}
+                pointerTilt
+                showMoistureLine
+                sceneVariant="yard"
+              />
+            </Suspense>
+            <span className="canvas-hint">
+              {active ? "Tap again or press Esc" : "Tap a sphere"}
+            </span>
+            {active && (
+              <button className="worker-reset" onClick={() => onSelect("")}>← Heap</button>
+            )}
+          </div>
+          <div className="worker-layers" role="group" aria-label="Depth layer">
+            {LAYERS.map((item) => (
+              <button
+                key={item.id}
+                className={layer === item.id ? "active" : ""}
+                onClick={() => changeLayer(item.id)}
+                aria-pressed={layer === item.id}
+              >
+                {item.label}
+                <small>{item.hint}</small>
+              </button>
+            ))}
+          </div>
+        </section>
       </div>
 
       <div className="worker-dock">
-        <div className="worker-card">
-          <div className="worker-card-id">
-            <span className="worker-zone">{node.id}</span>
-            <span className="worker-layer">{node.zone} · {nodeLayerLabel(node)}</span>
-          </div>
-          <span className={`worker-state ${status}`}>{stateText}</span>
-        </div>
-
-        <div className="worker-actions">
-          <button
-            className="worker-action primary"
-            onClick={() => onRake(node.id)}
-            disabled={!demoEnabled || !active || !needsAction || demoBusy}
-          >
-            <RakeIcon />
-            <span>{node.raked ? "Raked — drying" : "Record raking"}</span>
-          </button>
-          <button
-            className="worker-action secondary"
-            onClick={() => onPing(node.id)}
-            disabled={!demoEnabled || !active}
-          >
-            <BellIcon />
-            <span>Find ball (buzzer / LED)</span>
-          </button>
-          <button className="worker-action secondary" onClick={onExit}>
-            <span>← Back to yard</span>
-          </button>
-          <div className="worker-foot">
-            <p className="worker-hint">
-              {!demoEnabled
-                ? "Hardware commands are switched off on this deployment; the totem still shows the stored readings."
-                : ping && ping.id === node.id
-                  ? ping.simulated
-                    ? `Find-me sent for ${node.id} · gateway offline, shown on screen`
-                    : `Buzzer and LED on ${node.id} are active`
-                  : needsAction
-                    ? "This button records that you turned this heap; it does not activate hardware."
-                    : "Find-me commands need the ESP32 hub and sphere firmware to reach a physical buzzer or LED."}
-            </p>
-            {demoEnabled && (
-              <button className="worker-demo" onClick={() => setDrawer(true)}>
-                <GearIcon />
-                Demo controls
-              </button>
-            )}
-          </div>
-        </div>
+        {primaryAction}
+        <button
+          className="worker-action secondary"
+          onClick={() => onPing(node.id)}
+          disabled={!demoEnabled || !active || !needsAction}
+          title={!active ? "Inspect the sphere first" : undefined}
+        >
+          <BellIcon />
+          <span>Find sphere</span>
+        </button>
+        <p className="worker-foot-note" role="status">
+          {!demoEnabled
+            ? "Hardware commands off."
+            : ping && ping.id === node.id
+              ? ping.simulated
+                ? `Find-me sent for ${node.id} · screen only`
+                : `Buzzer and LED active on ${node.id}`
+              : needsAction && active
+                ? "Raking does not switch off the physical alarm."
+                : "Find-me needs hub and sphere firmware."}
+        </p>
       </div>
 
       {drawer && (
-        <div className="demo-drawer" role="dialog" aria-label="Demo simulator" onClick={() => setDrawer(false)}>
+        <div className="demo-drawer" role="dialog" aria-modal="true" aria-label="Demo simulator" onClick={() => setDrawer(false)}>
           <div className="demo-sheet" onClick={(event) => event.stopPropagation()}>
             <header>
-              <h2>Demo simulator</h2>
-              <button className="demo-close" onClick={() => setDrawer(false)}>
-                Close
-              </button>
+              <div>
+                <span className="eyebrow">DEMO</span>
+                <h2>Demo controls</h2>
+              </div>
+              <button className="btn btn-ghost" onClick={() => setDrawer(false)} autoFocus>Close ✕</button>
             </header>
-            <p className="fineprint">Hidden from the worker view. For the hackathon walkthrough only.</p>
+            <p className="fineprint">Simulated dashboard states only.</p>
             <DemoPanel autoRealert={totem.autoRealert} busy={demoBusy} onDemo={onDemo} />
-            <p className="fineprint">
-              Totem {totem.color} · re-alert window {totem.realertSecs}s · sphere layer filter {nodeLayer(node)}
-            </p>
+            <p className="fineprint">Totem {totem.color} · {totem.realertSecs}s re-alert · {zones.length} zones</p>
           </div>
         </div>
       )}

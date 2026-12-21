@@ -7,15 +7,13 @@ interface Props {
   busy: boolean;
   demoEnabled: boolean;
   onCollect: (id: string, source: CollectionSource) => void;
-  onDemoCollect: () => void;
-  onReset: () => void;
 }
 
-const COUNTERS: Array<{ key: keyof CollectionSummary; label: string; hint: string }> = [
-  { key: "expected", label: "Planned", hint: "lattice slots" },
-  { key: "detected", label: "Reported", hint: "has sent data" },
-  { key: "collected", label: "Collected", hint: "recovery logged" },
-  { key: "left", label: "Uncollected", hint: "planned minus collected" },
+const COUNTERS: Array<{ key: keyof CollectionSummary; label: string }> = [
+  { key: "expected", label: "Planned" },
+  { key: "detected", label: "Reported" },
+  { key: "collected", label: "Collected" },
+  { key: "left", label: "Left" },
 ];
 
 function shortTime(ms: number | null): string {
@@ -23,22 +21,14 @@ function shortTime(ms: number | null): string {
   return new Date(ms).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
 }
 
-export default function RecoveryPanel({
-  collection,
-  nodes,
-  busy,
-  demoEnabled,
-  onCollect,
-  onDemoCollect,
-  onReset,
-}: Props) {
+export default function RecoveryPanel({ collection, nodes, busy, demoEnabled, onCollect }: Props) {
   const [scan, setScan] = useState("");
   const [error, setError] = useState("");
 
   const recent = nodes
     .filter((node) => node.collected)
     .sort((a, b) => (b.collectedAtMs ?? 0) - (a.collectedAtMs ?? 0))
-    .slice(0, 4);
+    .slice(0, 6);
 
   const progress = collection.expected ? (collection.collected / collection.expected) * 100 : 0;
 
@@ -64,12 +54,9 @@ export default function RecoveryPanel({
   }
 
   return (
-    <section className="panel recovery-panel" aria-label="Sphere recovery">
-      <div className="panel-head compact">
-        <div>
-          <h2>Sphere recovery</h2>
-          <p>Planned · reported · collected · uncollected</p>
-        </div>
+    <section className="recovery-panel" aria-label="Sphere recovery">
+      <div className="drawer-lead">
+        <p>Recovery is logged separately from reporting.</p>
         <span className={`pill ${collection.left === 0 ? "green" : "amber"}`}>
           {collection.left === 0 ? "All recovered" : `${collection.left} left`}
         </span>
@@ -80,7 +67,6 @@ export default function RecoveryPanel({
           <div key={item.key}>
             <dt>{item.label}</dt>
             <dd>{collection[item.key] as number}</dd>
-            <small>{item.hint}</small>
           </div>
         ))}
       </dl>
@@ -90,8 +76,8 @@ export default function RecoveryPanel({
 
       {demoEnabled ? (
         <>
-          <form className="scan-form" onSubmit={submit}>
-            <label htmlFor="scan">Log a recovered sphere</label>
+          <form className="scan-form drawer-form" onSubmit={submit}>
+            <label htmlFor="scan">Sphere ID</label>
             <div className="scan-row">
               <input
                 id="scan"
@@ -100,53 +86,43 @@ export default function RecoveryPanel({
                   setScan(event.target.value);
                   setError("");
                 }}
-                placeholder="Sphere ID, e.g. C2-3"
+                placeholder="e.g. C2-3"
                 autoComplete="off"
                 spellCheck={false}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? "scan-error" : undefined}
               />
-              <button className="btn btn-primary" type="submit">
-                Log sphere
+              <button className="btn btn-primary" type="submit" disabled={busy}>
+                {busy ? "Saving…" : "Log"}
               </button>
             </div>
           </form>
           {error && (
-            <p className="scan-error" role="alert">
+            <p className="scan-error" id="scan-error" role="alert">
               {error}
             </p>
           )}
-
-          <div className="recovery-demo">
-            <button className="btn btn-ghost" onClick={onDemoCollect} disabled={busy}>
-              Collect 3 (demo)
-            </button>
-            <button className="btn btn-ghost" onClick={onReset} disabled={busy}>
-              Reset collection
-            </button>
-          </div>
         </>
       ) : (
-        <p className="fineprint">
-          Recovery logging is switched off on this deployment. The planned, reported and collected counts above are the
-          stored record.
-        </p>
+        <p className="fineprint">Recovery logging is off on this deployment.</p>
       )}
 
-      {recent.length > 0 && (
-        <ul className="recent-list">
-          {recent.map((node) => (
-            <li key={node.id}>
-              <b>{node.id}</b>
-              <span>{node.collectionSource?.toLowerCase() ?? "scan"}</span>
-              <time>{shortTime(node.collectedAtMs)}</time>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <p className="fineprint">
-        Collection is logged manually and tracked separately from raking. Positions stay assigned lattice slots, not live
-        locations.
-      </p>
+      <div className="recent-block">
+        <h3>Recent</h3>
+        {recent.length > 0 ? (
+          <ul className="recent-list">
+            {recent.map((node) => (
+              <li key={node.id}>
+                <b>{node.id}</b>
+                <span>{node.collectionSource?.toLowerCase() ?? "scan"}</span>
+                <time>{shortTime(node.collectedAtMs)}</time>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="fineprint">No recoveries logged.</p>
+        )}
+      </div>
     </section>
   );
 }

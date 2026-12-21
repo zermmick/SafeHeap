@@ -1,9 +1,9 @@
 import type { DemoAction } from "../api";
 
 const ACTIONS: Array<{ action: DemoAction; label: string; hint: string }> = [
-  { action: "risk", label: "Preview Orange Watch", hint: "Dashboard-only moisture simulation" },
-  { action: "critical", label: "Preview Red Alert", hint: "Dashboard-only alert simulation" },
-  { action: "dry", label: "Simulate Pocket Drying (Step Down)", hint: "Step the pocket one band closer to green" },
+  { action: "risk", label: "Watch band", hint: "Push C2 to watch" },
+  { action: "critical", label: "Simulate wet pocket", hint: "C2 · critical band" },
+  { action: "dry", label: "Step down", hint: "Dry one band" },
 ];
 
 export default function DemoPanel({
@@ -20,7 +20,8 @@ export default function DemoPanel({
       {ACTIONS.map((item) => (
         <button
           key={item.action}
-          className="demo-btn"
+          type="button"
+          className={`demo-btn ${item.action === "critical" ? "is-primary" : ""}`}
           onClick={() => onDemo(item.action)}
           disabled={busy}
         >
@@ -29,17 +30,14 @@ export default function DemoPanel({
         </button>
       ))}
       <button
+        type="button"
         className={`demo-btn toggle ${autoRealert ? "on" : ""}`}
         onClick={() => onDemo("auto")}
         aria-pressed={autoRealert}
         disabled={busy}
       >
-        <b>Toggle 20s Auto Re-Alert Demo</b>
-        <small>
-          {autoRealert
-            ? "ON · raked pockets re-alert after 20 s if they have not dried"
-            : "OFF · raked pockets wait 2 hours before re-alerting"}
-        </small>
+        <b>Auto re-alert</b>
+        <small>{autoRealert ? "On · 20s" : "Off · 2h"}</small>
       </button>
     </div>
   );
