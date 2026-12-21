@@ -945,34 +945,6 @@ samp {
   animation: ghost-in 1100ms var(--ease) 220ms both;
 }
 
-.hero-moisture-line {
-  position: absolute;
-  top: 0;
-  left: -72px;
-  z-index: 3;
-  width: calc(100% + 72px + 6vw);
-  height: 100%;
-  overflow: visible;
-  pointer-events: none;
-}
-
-.hero-moisture-line path {
-  fill: none;
-  stroke: var(--clay);
-  stroke-width: 2;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-  stroke-dasharray: 2600;
-  stroke-dashoffset: 2600;
-  animation: line-draw 1500ms var(--ease) 520ms forwards;
-}
-
-.hero-moisture-line circle {
-  fill: var(--clay);
-  opacity: 0;
-  animation: dot-in 400ms var(--ease) 1750ms forwards;
-}
-
 .hero-stage {
   position: relative;
   z-index: 1;
@@ -1312,14 +1284,6 @@ samp {
 @keyframes ghost-in {
   from { opacity: 0; transform: translateX(40px); }
   to { opacity: 1; transform: none; }
-}
-
-@keyframes line-draw {
-  to { stroke-dashoffset: 0; }
-}
-
-@keyframes dot-in {
-  to { opacity: 1; }
 }
 
 @keyframes cue-line {
@@ -7918,11 +7882,6 @@ samp {
     font-size: clamp(7rem, 20vw, 13rem);
   }
 
-  .hero-moisture-line {
-    left: -18px;
-    width: calc(100% + 18px + 4vw);
-  }
-
   .anno-top {
     top: 58px;
   }
@@ -9978,14 +9937,6 @@ samp {
     scroll-behavior: auto !important;
   }
 
-  .hero-moisture-line path {
-    stroke-dashoffset: 0;
-  }
-
-  .hero-moisture-line circle {
-    opacity: 1;
-  }
-
   .hero-copy > *,
   .hero-stage,
   .hero-ghost {
@@ -10172,30 +10123,9 @@ html.has-field-cursor select {
   background: rgba(196, 86, 43, 0.14);
 }
 
-.field-cursor-ring.is-drag {
-  width: 76px;
-  height: 76px;
-  border-color: rgba(242, 237, 223, 0.72);
-  background: rgba(7, 26, 20, 0.22);
-}
-
-.field-cursor-ring.is-drag .field-cursor-label {
-  opacity: 1;
-}
-
 .field-cursor-ring.is-text,
 .field-cursor-dot.is-hidden {
   opacity: 0 !important;
-}
-
-.field-cursor-label {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--bone);
-  opacity: 0;
-  transition: opacity 200ms ease;
 }
 
 .scroll-line {
@@ -10242,75 +10172,6 @@ html.has-field-cursor select {
 @keyframes title-rise {
   to {
     transform: translate3d(0, 0, 0);
-  }
-}
-
-.hero-moisture-line path.hero-line-run {
-  stroke-dasharray: 10 90;
-  stroke-dashoffset: 100;
-  stroke-width: 3.4;
-  opacity: 0;
-  animation: line-run 6.5s cubic-bezier(0.4, 0, 0.2, 1) 2.2s infinite;
-}
-
-@keyframes line-run {
-  0% {
-    stroke-dashoffset: 100;
-    opacity: 0;
-  }
-  10% {
-    opacity: 1;
-  }
-  82% {
-    opacity: 1;
-  }
-  100% {
-    stroke-dashoffset: 0;
-    opacity: 0;
-  }
-}
-
-.hero-dial {
-  position: absolute;
-  top: 50%;
-  left: 54%;
-  z-index: 2;
-  width: min(94%, 540px);
-  aspect-ratio: 1;
-  opacity: 0.62;
-  transform: translate(-50%, -50%);
-  mix-blend-mode: screen;
-  pointer-events: none;
-}
-
-.hero-dial svg {
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-  animation: dial-spin 78s linear infinite;
-}
-
-.hero-dial circle,
-.hero-dial line {
-  fill: none;
-  stroke: rgba(242, 237, 223, 0.26);
-  stroke-width: 1;
-  vector-effect: non-scaling-stroke;
-}
-
-.hero-dial circle:first-child {
-  stroke: rgba(196, 86, 43, 0.55);
-  stroke-dasharray: 2 9;
-}
-
-.hero-dial circle.dial-accent {
-  fill: var(--clay);
-  stroke: none;
-}
-
-@keyframes dial-spin {
-  to {
-    transform: rotate(360deg);
   }
 }
 
@@ -10460,12 +10321,10 @@ html.has-field-cursor select {
     animation: none;
   }
 
-  .hero-line-run,
   .dial-accent {
     display: none;
   }
 
-  .hero-dial svg,
   .hero-ticker-track {
     animation: none;
   }
@@ -10483,17 +10342,14 @@ html.has-field-cursor select {
 @media print {
   .field-cursor,
   .scroll-line,
-  .hero-ticker,
-  .hero-dial,
-  .hero-line-run {
+  .hero-ticker {
     display: none !important;
   }
 }
 
 /* Cursor feedback must be instant; transitions on a pointer follower feel late. */
 .field-cursor-ring,
-.field-cursor-dot,
-.field-cursor-label {
+.field-cursor-dot {
   transition: none;
 }
 

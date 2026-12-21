@@ -380,11 +380,6 @@ export default function HomeView({
 
           <div className="hero-visual" aria-label="Live 3D heap cutaway">
             <span className="hero-ghost" aria-hidden="true">Moisture</span>
-            <svg className="hero-moisture-line" viewBox="0 0 1440 900" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 598 C 250 556, 430 602, 686 548 S 1130 470, 1440 524" />
-              <path className="hero-line-run" pathLength={100} d="M0 598 C 250 556, 430 602, 686 548 S 1130 470, 1440 524" />
-              <circle cx="1118" cy="489" r="4.5" />
-            </svg>
 
             <div className="hero-stage">
               <div className="hero-stage-head">
@@ -413,29 +408,6 @@ export default function HomeView({
                     sceneVariant="hero"
                   />
                 </Suspense>
-                <div className="hero-dial" aria-hidden="true">
-                  <svg viewBox="0 0 600 600">
-                    <circle cx="300" cy="300" r="282" />
-                    <circle cx="300" cy="300" r="206" />
-                    <g>
-                      {Array.from({ length: 72 }, (_, index) => {
-                        const angle = (index / 72) * Math.PI * 2;
-                        const major = index % 6 === 0;
-                        const inner = major ? 252 : 264;
-                        return (
-                          <line
-                            key={index}
-                            x1={300 + Math.cos(angle) * inner}
-                            y1={300 + Math.sin(angle) * inner}
-                            x2={300 + Math.cos(angle) * 274}
-                            y2={300 + Math.sin(angle) * 274}
-                          />
-                        );
-                      })}
-                    </g>
-                    <circle className="dial-accent" cx="300" cy="18" r="4.5" />
-                  </svg>
-                </div>
               </div>
 
               <div className="hero-anno anno-top">

@@ -613,7 +613,7 @@ interface Chunk {
   color: THREE.Color;
 }
 
-/** Open-front copra block with loose husk and copra pieces on its cut faces. */
+/** Open cutaway: loose husk and copra pieces around the heap, with an edge outline only. */
 function CopraBlock({ nodes }: { nodes: SphereNode[] }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
   const chunks = useMemo<Chunk[]>(() => {
@@ -672,27 +672,6 @@ function CopraBlock({ nodes }: { nodes: SphereNode[] }) {
 
   return (
     <group>
-      <mesh position={[0, 0.06, 0]} castShadow receiveShadow>
-        <boxGeometry args={[5.6, 0.32, 5.0]} />
-        <meshStandardMaterial color={STAGE.shellDark} roughness={1} metalness={0} />
-      </mesh>
-      <mesh position={[0, 1.95, -2.48]} castShadow receiveShadow>
-        <boxGeometry args={[5.6, 3.9, 0.34]} />
-        <meshStandardMaterial color={STAGE.shell} roughness={1} metalness={0} />
-      </mesh>
-      <mesh position={[-2.78, 1.95, 0]} castShadow receiveShadow>
-        <boxGeometry args={[0.34, 3.9, 5.0]} />
-        <meshStandardMaterial color={STAGE.shell} roughness={1} metalness={0} />
-      </mesh>
-      <mesh position={[2.78, 1.95, 0]} castShadow receiveShadow>
-        <boxGeometry args={[0.34, 3.9, 5.0]} />
-        <meshStandardMaterial color={STAGE.shell} roughness={1} metalness={0} />
-      </mesh>
-      <mesh position={[0, 3.9, -1.3]} castShadow receiveShadow>
-        <boxGeometry args={[5.6, 0.3, 2.6]} />
-        <meshStandardMaterial color={STAGE.shell} roughness={1} metalness={0} />
-      </mesh>
-
       <instancedMesh ref={meshRef} args={[undefined, undefined, chunks.length]} castShadow receiveShadow>
         <dodecahedronGeometry args={[0.23, 0]} />
         <meshStandardMaterial color="#ffffff" roughness={0.98} metalness={0} />

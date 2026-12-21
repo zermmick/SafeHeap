@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 
 /**
- * Field cursor: a small clay dot with a trailing ring. It grows on controls,
- * says DRAG over a 3D stage, and gives way to the caret in text fields.
+ * Field cursor: a small clay dot with a trailing ring. It grows on controls
+ * and gives way to the caret in text fields.
  * Fine pointers only; reduced motion and touch keep the native cursor.
  */
 export default function FieldCursor() {
@@ -40,9 +40,7 @@ export default function FieldCursor() {
       }
       const target = event.target as Element | null;
       const field = target?.closest("input, textarea, select");
-      const drag = !field && target?.closest(".stage-canvas, .hero-canvas, .story-canvas, .worker-canvas, .sim-canvas");
-      const link = !field && !drag && target?.closest("a, button, [role='button'], .static-pearl, label");
-      ring.classList.toggle("is-drag", Boolean(drag));
+      const link = !field && target?.closest("a, button, [role='button'], .static-pearl, label");
       ring.classList.toggle("is-link", Boolean(link));
       ring.classList.toggle("is-text", Boolean(field));
       dot.classList.toggle("is-hidden", Boolean(field));
@@ -82,9 +80,7 @@ export default function FieldCursor() {
 
   return (
     <div className="field-cursor" aria-hidden="true">
-      <div ref={ringRef} className="field-cursor-ring">
-        <span className="field-cursor-label">Drag</span>
-      </div>
+      <div ref={ringRef} className="field-cursor-ring" />
       <div ref={dotRef} className="field-cursor-dot" />
     </div>
   );
