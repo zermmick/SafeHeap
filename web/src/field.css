@@ -10288,12 +10288,6 @@ html.has-field-cursor select {
 }
 
 @media (max-width: 720px) {
-  .hero-dial {
-    left: 50%;
-    width: 96%;
-    opacity: 0.46;
-  }
-
   .hero-ticker-group span {
     padding: 11px 18px;
     font-size: 10px;

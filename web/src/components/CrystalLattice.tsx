@@ -798,74 +798,6 @@ function LayerFrame({ layer }: { layer: Exclude<Layer, "all"> }) {
 }
 
 /** Data-driven wet front: a volume that grows where reported risk clusters. */
-function WetFront({ nodes }: { nodes: SphereNode[] }) {
-  const wet = useMemo(
-    () => nodes.filter((node) => !node.raked && (node.riskLevel === "CRITICAL" || node.riskLevel === "RISK")),
-    [nodes],
-  );
-  const group = useRef<THREE.Group>(null);
-  const solid = useRef<THREE.MeshBasicMaterial>(null);
-  const wire = useRef<THREE.MeshBasicMaterial>(null);
-  const expand = useRef(0.65);
-  const geometry = useMemo(() => {
-    if (!wet.length) return null;
-    const xs = wet.map((node) => node.position[0]);
-    const ys = wet.map((node) => node.position[1]);
-    const zs = wet.map((node) => node.position[2]);
-    const center: [number, number, number] = [
-      xs.reduce((a, b) => a + b, 0) / xs.length,
-      ys.reduce((a, b) => a + b, 0) / ys.length,
-      zs.reduce((a, b) => a + b, 0) / zs.length,
-    ];
-    const spread = (values: number[]) => Math.max(0.62, (Math.max(...values) - Math.min(...values)) / 2 + 0.72);
-    return {
-      center,
-      scale: [spread(xs), Math.max(0.62, spread(ys) * 0.82), spread(zs)] as [number, number, number],
-      critical: wet.some((node) => node.riskLevel === "CRITICAL"),
-    };
-  }, [wet]);
-
-  useEffect(() => {
-    expand.current = 0.65;
-  }, [wet.length, geometry?.critical]);
-
-  useFrame((_, delta) => {
-    if (!group.current) return;
-    expand.current += (1 - expand.current) * Math.min(1, delta * 2.4);
-    group.current.scale.setScalar(expand.current);
-    if (solid.current && geometry) solid.current.opacity = (geometry.critical ? 0.14 : 0.1) * expand.current;
-    if (wire.current && geometry) wire.current.opacity = (geometry.critical ? 0.16 : 0.12) * expand.current;
-  });
-
-  if (!geometry) return null;
-  const tone = geometry.critical ? SOLID.red : SOLID.orange;
-  return (
-    <group position={geometry.center}>
-      <group ref={group}>
-        <mesh scale={geometry.scale} raycast={() => {}}>
-          <sphereGeometry args={[1, 28, 18]} />
-          <meshBasicMaterial ref={solid} color={tone} transparent opacity={0.16} depthWrite={false} />
-        </mesh>
-        <mesh scale={[geometry.scale[0] * 1.04, geometry.scale[1] * 1.04, geometry.scale[2] * 1.04]} raycast={() => {}}>
-          <sphereGeometry args={[1, 16, 10]} />
-          <meshBasicMaterial ref={wire} color={tone} wireframe transparent opacity={0.22} depthWrite={false} />
-        </mesh>
-        {[-0.28, 0.28].map((offset) => (
-          <mesh
-            key={offset}
-            rotation={[Math.PI / 2, 0, 0]}
-            position={[0, offset * geometry.scale[1], 0]}
-            scale={[geometry.scale[0] * 0.94, geometry.scale[2] * 0.94, 1]}
-            raycast={() => {}}
-          >
-            <ringGeometry args={[0.92, 0.99, 48]} />
-            <meshBasicMaterial color={tone} transparent opacity={0.34} depthWrite={false} side={THREE.DoubleSide} />
-          </mesh>
-        ))}
-      </group>
-    </group>
-  );
-}
 
 function YardTotem({ command }: { command: TotemCommand }) {
   const color = command.color === "GREEN" ? SOLID.green : command.color === "ORANGE" ? SOLID.orange : SOLID.red;
@@ -1071,7 +1003,6 @@ function SceneContents({
               {showTotem && <YardTotem command={totem} />}
               <LatticeBonds nodes={placed} layer={layer} viewMode={viewMode} />
               {storyLayer && <LayerFrame layer={storyLayer} />}
-              <WetFront nodes={placed} />
               {visible.map((node) => {
                 const lift = layerLift(node, layer, viewMode);
                 const dimmed = Boolean(storyLayer) && nodeLayer(node) !== storyLayer;
